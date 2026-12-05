@@ -1,0 +1,12 @@
+[Unit]
+Description=EAC Monitor — system snapshot before Easy Anti-Cheat starts
+Documentation=https://github.com/Cazacu02/eac-monitor
+Before=easyanticheat_eos.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/eac-monitor pre
+TimeoutStartSec=8
+
+[Install]
+WantedBy=easyanticheat_eos.service

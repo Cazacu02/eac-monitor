@@ -1,0 +1,132 @@
+# RAPORT DE EXEMPLU. Generat de tools/make-samples.py din fixture-ul de test care
+# reproduce o sesiune reală EAC Linux v2 + Fortnite (decembrie 2026). Detaliile
+# personale (utilizator, alte programe, PID-uri) au fost înlocuite cu valori inventate.
+
+════════════════════════════════════════════════════════════════════════
+ RAPORT EAC MONITOR 1.1.0
+ Sesiunea 20261205-170705
+════════════════════════════════════════════════════════════════════════
+Început:   2026-12-05 14:13:20
+Sfârșit:   2026-12-05 14:19:49     Durată: 6m 29s
+Binar EAC: /usr/local/bin/easyanticheat_eos
+SHA-256:   abababababababababababababababababababababababababababababababab
+
+VERDICT: ✅ NIMIC SUSPECT — EAC a rămas în limitele așteptate.
+         5 lucruri de știut sunt în secțiunea 3.
+
+── 1. Integritatea monitorizării ───────────────────────────────────────
+ [OK] auditd activ (PID 38198), 80/80 reguli eacm încărcate la început
+ [OK] niciun eveniment audit pierdut
+ [OK] regulile audit au rămas neschimbate
+ [OK] 78 eșantioane, 13 verificări ale auditului în timpul sesiunii
+ [OK] filtrul de rețea pe grupul EAC (system.slice/easyanticheat_eos.service)
+ [OK] auditul a prins procesul EAC (164 evenimente)
+
+── 2. PROBLEME CRITICE ─────────────────────────────────────────────────
+ (niciuna)
+
+── 3. DE ȘTIUT (normal pentru un anti-cheat, dar bine de știut) ────────
+   1. A accesat /proc al jocului (steam.exe [PID 53386] …/wine/x86_64-unix/wine-preloader): exe
+   2. A inspectat alte programe care rulau (/proc): 3 procese — syncthing, redis-server, postgres
+   3. S-a atașat la procesul jocului FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader cu ptrace: s-a atașat, a citit memorie ×60, a scris în memorie ×12, a rulat apeluri de sistem ×6, a citit registre ×5, a schimbat registre ×3, l-a reluat ×2, s-a desprins — injectare de apeluri de sistem: anti-cheat-ul pune jocul să execute operații în numele lui
+   4. A preluat un descriptor de la joc (FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader) cu pidfd_getfd
+   5. A încărcat 7 program(e) eBPF în kernel: PtraceAccessCheck (lsm), PtraceTraceme (lsm), BpfMap (lsm), SchedProcessExec (tracing), MmapFile (lsm), FileMprotect (lsm), FileOpen (lsm)
+      Acești „senzori” din kernel pot observa activitatea de pe tot sistemul (de exemplu fiecare fișier deschis și fiecare program pornit) cât rulează jocul.
+
+── 4. Rezumat activitate EAC ───────────────────────────────────────────
+ Procese în arborele EAC:           1 (53517)
+ Evenimente audit atribuite EAC:    164
+ Porniri ale serviciului:           1
+ Scrieri în folderul propriu:       2 (2 fișiere)
+ Accese la fișierele jocului:       4 (4 fișiere)
+ Accese în zone sensibile:          0
+ Scrieri în alte locuri:            0
+ Procese lansate:                   0
+ Socket-uri de rețea create:        0
+ Pachete de rețea (firewall):       0 trimise / 0 primite
+ Alte procese inspectate:           4
+ Operații ptrace:                   90
+ Citiri din memoria altor procese:  0
+ Scrieri în memoria altor procese:  0
+ Apeluri eBPF (bpf):                55
+ Programe eBPF încărcate de EAC:    7
+
+── 5. Detalii ──────────────────────────────────────────────────────────
+ ▸ Fișiere scrise în folderul propriu
+     /var/lib/easyanticheat_eos/lock
+     /var/lib/easyanticheat_eos/THIRD-PARTY-NOTICES.txt
+ ▸ Fișierele jocului accesate (legitim: verificarea integrității jocului)
+     /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-unix/ntdll.so (deschidere (mod necunoscut))
+     /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-windows/kernel32.dll (deschidere (mod necunoscut))
+     /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-windows/user32.dll (deschidere (mod necunoscut))
+     /home/alice/EpicGames/Fortnite/FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe (deschidere (mod necunoscut))
+ ▸ Informații (nu sunt alerte)
+     A deschis 4 fișiere din /usr/lib/x86_64-linux-gnu (biblioteci încărcate de joc — verificarea modulelor)
+     A deschis obiecte memfd ×1
+     A citit/scris propriile intrări /proc ×1
+ ▸ Starea procesului EAC (eșantionare)
+     PID 53517 easyanticheat_e — /usr/local/bin/easyanticheat_eos (părinte 1)
+ ▸ Descriptori deschiși de EAC (eșantionați la fiecare 5 s; număr = eșantioane)
+     (nimic)
+ ▸ Comenzi eBPF folosite de EAC
+     MAP_LOOKUP_ELEM: 40
+     PROG_LOAD: 7
+     RAW_TRACEPOINT_OPEN: 7
+     MAP_CREATE: 1
+ ▸ Programe eBPF (bpftool)
+     id 288 tip lsm nume PtraceAccessCheck
+     id 289 tip lsm nume PtraceTraceme
+     id 290 tip lsm nume BpfMap
+     id 291 tip tracing nume SchedProcessExec
+     id 292 tip lsm nume MmapFile
+     id 293 tip lsm nume FileMprotect
+     id 294 tip lsm nume FileOpen
+ ▸ Jurnalul serviciului EAC (journalctl)
+     (nimic)
+ ▸ Unde a comunicat jocul (informativ — trafic criptat, nu poate fi inspectat)
+     (nimic)
+ ▸ Modificări de sistem făcute de alte programe în timpul sesiunii (audit)
+     (nimic)
+
+── 6. Ce NU poate vedea acest monitor ──────────────────────────────────
+ • Datele trimise prin joc: EAC vorbește cu jocul printr-un socket local, iar jocul
+   cu serverele Epic prin trafic criptat. Pe acest canal poate pleca orice.
+ • Ce citesc programele eBPF în kernel după ce sunt încărcate (vezi doar că există
+   și unde se atașează).
+ • Citirile obișnuite în afara zonelor sensibile (ex. /etc, /usr) nu sunt înregistrate.
+ • Descriptorii și procesele sunt eșantionate periodic; evenimentele importante sunt
+   însă înregistrate continuu de audit.
+ • Operațiile făcute prin io_uring (dacă apare, e semnalat ca problemă critică).
+ • Citirile scurte din datele private /proc ale altor procese (ex. /proc/<pid>/environ):
+   se văd doar dacă fișierul e încă deschis la eșantionare. Accesul la memorie prin
+   ptrace / process_vm_* e înregistrat mereu.
+
+── 7. Evenimente audit ale EAC (interpretate, fără apelurile bpf) ──────
+ 14:13:20.001 pid=53517 execve ok /usr/local/bin/easyanticheat_eos /lib64/ld-linux-x86-64.so.2 cmd: /usr/local/bin/easyanticheat_eos [eacm_exec]
+ 14:13:20.002 pid=53517 openat ok /var/lib/easyanticheat_eos/lock [eacm_write]
+ 14:13:20.003 pid=53517 openat ok /var/lib/easyanticheat_eos/THIRD-PARTY-NOTICES.txt [eacm_write]
+ 14:13:20.004 pid=53517 ptrace SEIZE → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]
+ 14:13:20.004–14:13:20.010 pid=53517 ptrace PEEKDATA → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×60
+ 14:13:20.010–14:13:20.011 pid=53517 ptrace POKEDATA → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×12
+ 14:13:20.011–14:13:20.012 pid=53517 ptrace GETREGSET → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×5
+ 14:13:20.012–14:13:20.012 pid=53517 ptrace SETREGSET → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×3
+ 14:13:20.012–14:13:20.013 pid=53517 ptrace SYSCALL → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×6
+ 14:13:20.013–14:13:20.013 pid=53517 ptrace CONT → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]  ×2
+ 14:13:20.014 pid=53517 ptrace DETACH → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]
+ 14:13:20.015 pid=53517 pidfd_open → FortniteClient- (FortniteClient-Win64-Shipping.exe) [PID 53563] …/wine/x86_64-unix/wine-preloader ok [eacm_mem]
+ 14:13:20.016 pid=53517 pidfd_getfd ok [eacm_mem]
+ 14:13:20.017 pid=53517 openat ok /proc/1238/exe [eacm_sens]
+ 14:13:20.018 pid=53517 openat ok /proc/2327/exe [eacm_sens]
+ 14:13:20.019 pid=53517 openat ok /proc/2591/exe [eacm_sens]
+ 14:13:20.020 pid=53517 openat ok /proc/53386/exe [eacm_sens]
+ 14:13:20.021 pid=53517 openat2 ok /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-unix/ntdll.so [eacm_sens]
+ 14:13:20.022 pid=53517 openat2 ok /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-windows/kernel32.dll [eacm_sens]
+ 14:13:20.023 pid=53517 openat2 ok /home/alice/.local/share/com.epicgames.eglv2/compat/runtime/GE-Proton11-14/files/lib/wine/x86_64-windows/user32.dll [eacm_sens]
+ 14:13:20.024 pid=53517 openat2 ok /home/alice/EpicGames/Fortnite/FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe [eacm_sens]
+ 14:13:20.025 pid=53517 openat2 ok /usr/lib/x86_64-linux-gnu/libc.so.6 [eacm_write]
+ 14:13:20.026 pid=53517 openat2 ok /usr/lib/x86_64-linux-gnu/libX11.so.6.4.0 [eacm_write]
+ 14:13:20.027 pid=53517 openat2 ok /usr/lib/x86_64-linux-gnu/libvulkan.so.1.3.275 [eacm_write]
+ 14:13:20.028 pid=53517 openat2 ok /usr/lib/x86_64-linux-gnu/libnvidia-glcore.so.595.112.07 [eacm_write]
+ 14:13:20.029 pid=53517 openat2 FAILED(exit=-2) /memfd:wine-mapping [eacm_write]
+ 14:13:20.030 pid=53517 openat ok /proc/self/fd/6 [eacm_sens]
+

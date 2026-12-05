@@ -1,0 +1,144 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# EAC Monitor — desktop notifications, started automatically at login.
+#  • when EAC starts:  "🛡️ Monitoring started"
+#  • when it stops:    the verdict, with a "Download report" button; if you close the
+#                      notification without downloading, the report is deleted
+#  • if EAC runs without the monitor: a warning
+RUN_DIR="${EACM_RUN_DIR:-/run/eac-monitor}"
+REPORT_DIR="${EACM_REPORT_DIR:-/var/lib/eac-monitor/reports}"
+CONF="${EACM_CONF:-/etc/eac-monitor.conf}"
+EAC_UNIT="${EACM_EAC_UNIT:-easyanticheat_eos.service}"
+SEEN_DIR="${XDG_RUNTIME_DIR:-/tmp/eac-monitor-$UID}/eac-monitor"
+POLL="${EACM_POLL:-2}"
+UNMON_SECS="${EACM_UNMON_SECS:-20}"
+APP="EAC Monitor"
+
+lang=$(sed -n 's/^LANGUAGE=//p' "$CONF" 2>/dev/null | tr -d "\"'" | head -n1)
+if [ -z "$lang" ] || [ "$lang" = "auto" ]; then
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ro*) lang=ro ;; *) lang=en ;; esac
+fi
+if [ "$lang" = "ro" ]; then
+    S_START="🛡️ A pornit monitorizarea"
+    S_TEST_START="🧪 Test: a pornit monitorizarea"
+    S_START_BODY="Easy Anti-Cheat rulează din %s. Se înregistrează fișiere, procese, rețea, memorie și kernel."
+    S_NOW="acum"
+    S_UNMON="⚠️ EAC rulează NEMONITORIZAT"
+    S_UNMON_BODY="Easy Anti-Cheat e pornit, dar monitorul nu. Verifică în terminal: sudo eac-monitor status"
+    S_DOWNLOAD="Descarcă raportul"
+    S_SAVED="Raport salvat"
+    S_SAVE_FAIL="Raportul nu a putut fi salvat"
+    S_FILE="eac-raport-%s.txt"
+    S_SHOW="Raportul complet: eac-monitor show %s"
+    S_DEFAULT_TITLE="EAC Monitor"
+    S_DEFAULT_BODY="Sesiune încheiată"
+else
+    S_START="🛡️ Monitoring started"
+    S_TEST_START="🧪 Test: monitoring started"
+    S_START_BODY="Easy Anti-Cheat running since %s. Recording files, processes, network, memory and kernel activity."
+    S_NOW="now"
+    S_UNMON="⚠️ EAC is running UNMONITORED"
+    S_UNMON_BODY="Easy Anti-Cheat is running but the monitor is not. Check in a terminal: sudo eac-monitor status"
+    S_DOWNLOAD="Download report"
+    S_SAVED="Report saved"
+    S_SAVE_FAIL="The report could not be saved"
+    S_FILE="eac-report-%s.txt"
+    S_SHOW="Full report: eac-monitor show %s"
+    S_DEFAULT_TITLE="EAC Monitor"
+    S_DEFAULT_BODY="Session finished"
+fi
+
+mkdir -p "$SEEN_DIR" || exit 1
+exec 9>"$SEEN_DIR/.lock"
+flock -n 9 || exit 0          # a single instance per session
+shopt -s nullglob
+
+# libnotify >= 0.7.9 supports buttons (--action) and --wait
+HAS_ACTIONS=0
+notify-send --help 2>&1 | grep -q -- '--action' && HAS_ACTIONS=1
+
+kv() { sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n1; }
+
+download_dir() {
+    local d
+    d=$(xdg-user-dir DOWNLOAD 2>/dev/null)
+    if [ -z "$d" ] || [ "$d" = "$HOME" ]; then d="$HOME/Downloads"; fi
+    printf '%s' "$d"
+}
+
+show_report() {
+    local dir="$1" id title body verdict urg icon
+    id=$(basename "$dir")
+    [ -e "$SEEN_DIR/$id" ] && return
+    : > "$SEEN_DIR/$id"
+    title=$(kv TITLE "$dir/summary")
+    body=$(kv BODY "$dir/summary")
+    verdict=$(kv VERDICT "$dir/summary")
+    case "$verdict" in
+        ok)         urg=normal;   icon=security-high ;;
+        incomplete) urg=critical; icon=dialog-question ;;
+        *)          urg=critical; icon=dialog-warning ;;
+    esac
+    if [ "$HAS_ACTIONS" -eq 0 ]; then
+        # no buttons: keep the report (it expires after RETENTION_DAYS) and say how to read it
+        # shellcheck disable=SC2059
+        notify-send -a "$APP" -u "$urg" -i "$icon" "${title:-$S_DEFAULT_TITLE}" \
+            "${body:-$S_DEFAULT_BODY} · $(printf "$S_SHOW" "$id")"
+        return
+    fi
+    (
+        act=$(notify-send -a "$APP" -u "$urg" -i "$icon" -t 0 -A save="$S_DOWNLOAD" --wait \
+              "${title:-$S_DEFAULT_TITLE}" "${body:-$S_DEFAULT_BODY}" 2>/dev/null)
+        if [ "$act" = "save" ]; then
+            dl=$(download_dir)
+            mkdir -p "$dl"
+            # shellcheck disable=SC2059
+            dest="$dl/$(printf "$S_FILE" "$id")"
+            if cp -- "$dir/report.txt" "$dest"; then
+                notify-send -a "$APP" -i document-save "$S_SAVED" "$dest"
+            else
+                notify-send -a "$APP" -u critical -i dialog-error "$S_SAVE_FAIL" "$dest"
+            fi
+        fi
+        rm -rf -- "$dir"
+        rm -f -- "$SEEN_DIR/$id"
+    ) &
+}
+
+active_id=""
+unmon_since=0
+unmon_warned=0
+while true; do
+    if [ -r "$RUN_DIR/active" ]; then
+        read -r id start_ts _ < "$RUN_DIR/active"
+        if [ -n "$id" ] && [ "$id" != "$active_id" ]; then
+            active_id="$id"
+            title="$S_START"
+            [[ $id == test-* ]] && title="$S_TEST_START"
+            when=$(date -d "@${start_ts:-0}" +%H:%M 2>/dev/null)
+            # shellcheck disable=SC2059
+            notify-send -a "$APP" -u normal -i security-high "$title" \
+                "$(printf "$S_START_BODY" "${when:-$S_NOW}")"
+        fi
+        unmon_since=0
+        unmon_warned=0
+    else
+        active_id=""
+        state=$(systemctl is-active "$EAC_UNIT" 2>/dev/null)
+        if [ "$state" = "active" ] || [ "$state" = "activating" ]; then
+            now=$(date +%s)
+            [ "$unmon_since" -eq 0 ] && unmon_since=$now
+            if [ $((now - unmon_since)) -ge "$UNMON_SECS" ] && [ "$unmon_warned" -eq 0 ]; then
+                notify-send -a "$APP" -u critical -i dialog-warning "$S_UNMON" "$S_UNMON_BODY"
+                unmon_warned=1
+            fi
+        else
+            unmon_since=0
+            unmon_warned=0
+        fi
+    fi
+    for d in "$REPORT_DIR"/*/; do
+        [ -f "${d}summary" ] && show_report "${d%/}"
+    done
+    sleep "$POLL"
+done

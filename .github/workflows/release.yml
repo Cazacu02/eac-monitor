@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check that the tag matches the version
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          grep -qx "VERSION = \"$v\"" src/eac-monitor || { echo "src/eac-monitor is not $v"; exit 1; }
+          grep -qx "VERSION=\"$v\"" install.sh || { echo "install.sh is not $v"; exit 1; }
+          grep -q "^## \[$v\]" CHANGELOG.md || { echo "CHANGELOG.md has no [$v] section"; exit 1; }
+
+      - name: Lint and test
+        run: |
+          python -m pip install pyflakes
+          command -v shellcheck || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+          make lint PY=python
+          make test PY=python
+
+      - name: Build
+        run: make dist
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '/^## \[/ { p = (index($0, "[" v "]") > 0); next } p' CHANGELOG.md \
+            > dist/RELEASE_NOTES.md
+          cat >> dist/RELEASE_NOTES.md <<'NOTES'
+
+          ### Install or upgrade
+
+          ```bash
+          wget https://github.com/Cazacu02/eac-monitor/releases/latest/download/eac-monitor-install.sh
+          wget https://github.com/Cazacu02/eac-monitor/releases/latest/download/eac-monitor-install.sh.sha256
+          sha256sum -c eac-monitor-install.sh.sha256
+          sudo bash eac-monitor-install.sh
+          ```
+
+          Upgrading keeps your settings. Not affiliated with Epic Games.
+          NOTES
+          cat dist/RELEASE_NOTES.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/eac-monitor-install.sh
+            dist/eac-monitor-install.sh.sha256

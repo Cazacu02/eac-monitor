@@ -1,0 +1,17 @@
+[Unit]
+Description=EAC Monitor — watch the Easy Anti-Cheat session
+Documentation=https://github.com/Cazacu02/eac-monitor
+After=easyanticheat_eos.service
+BindsTo=easyanticheat_eos.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/eac-monitor run
+KillMode=mixed
+TimeoutStopSec=180
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+
+[Install]
+WantedBy=easyanticheat_eos.service

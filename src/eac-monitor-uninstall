@@ -1,0 +1,57 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# EAC Monitor — complete removal.   Usage: sudo eac-monitor-uninstall
+CONF=/etc/eac-monitor.conf
+lang=$(sed -n 's/^LANGUAGE=//p' "$CONF" 2>/dev/null | tr -d "\"'" | head -n1)
+if [ -z "$lang" ] || [ "$lang" = "auto" ]; then
+    case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in ro*) lang=ro ;; *) lang=en ;; esac
+fi
+if [ "$lang" = "ro" ]; then
+    S_ROOT="Rulează: sudo eac-monitor-uninstall"
+    S_LOCKED="Regulile audit sunt blocate: dispar complet la următorul reboot."
+    S_DONE="EAC Monitor a fost dezinstalat."
+    S_LEFT="auditd și nftables au rămas instalate (le poți scoate cu managerul de pachete)."
+else
+    S_ROOT="Run: sudo eac-monitor-uninstall"
+    S_LOCKED="The audit rules are locked: they disappear completely at the next reboot."
+    S_DONE="EAC Monitor was uninstalled."
+    S_LEFT="auditd and nftables are still installed (remove them with your package manager)."
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    echo "$S_ROOT"
+    exit 1
+fi
+USER_NAME=$(sed -n 's/^USER=//p' "$CONF" 2>/dev/null | tr -d "\"'")
+
+systemctl disable --now eacm-session.service eacm-pre.service >/dev/null 2>&1
+rm -f /etc/systemd/system/eacm-session.service /etc/systemd/system/eacm-pre.service
+systemctl daemon-reload 2>/dev/null
+
+locked=0
+auditctl -s 2>/dev/null | grep -q '^enabled 2' && locked=1
+rm -f /etc/audit/rules.d/eac-monitor.rules /etc/audit/rules.d/zz-eac-monitor-lock.rules
+if [ "$locked" -eq 1 ]; then
+    augenrules >/dev/null 2>&1
+    echo "$S_LOCKED"
+else
+    augenrules --load >/dev/null 2>&1
+fi
+if [ -f /etc/audit/auditd.conf.eacm-backup ]; then
+    mv -f /etc/audit/auditd.conf.eacm-backup /etc/audit/auditd.conf
+    pkill -HUP -x auditd 2>/dev/null
+fi
+
+nft delete table inet eacm >/dev/null 2>&1
+rm -rf /var/lib/eac-monitor /run/eac-monitor "$CONF"
+
+if [ -n "$USER_NAME" ]; then
+    H=$(getent passwd "$USER_NAME" | cut -d: -f6)
+    pkill -u "$USER_NAME" -f eac-monitor-notify 2>/dev/null
+    if [ -n "$H" ]; then
+        rm -f "$H/.local/bin/eac-monitor-notify" "$H/.config/autostart/eac-monitor-notify.desktop"
+    fi
+fi
+rm -f /usr/local/sbin/eac-monitor
+echo "$S_DONE"
+echo "$S_LEFT"
+rm -f /usr/local/sbin/eac-monitor-uninstall

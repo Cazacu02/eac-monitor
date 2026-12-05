@@ -1,0 +1,3307 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""EAC Monitor — see what Easy Anti-Cheat (Linux v2) does on your system.
+
+Single-file tool, Python 3.10+ standard library only. It runs as root from two
+systemd units bound to easyanticheat_eos.service and writes one report per EAC
+session. Run `eac-monitor --help` for the commands.
+"""
+
+import glob
+import hashlib
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+import traceback
+from collections import Counter
+
+VERSION = "1.1.0"
+
+CONF_FILE = os.environ.get("EACM_CONF", "/etc/eac-monitor.conf")
+STATE_DIR = os.environ.get("EACM_STATE_DIR", "/var/lib/eac-monitor")
+RUN_DIR = os.environ.get("EACM_RUN_DIR", "/run/eac-monitor")
+AUDIT_DIR = os.environ.get("EACM_AUDIT_DIR", "/var/log/audit")
+REPORT_DIR = os.path.join(STATE_DIR, "reports")
+SESSION_DIR = os.path.join(STATE_DIR, "sessions")
+# The name matters: augenrules keeps only the last "-b" line, and our file must
+# sort after the distribution's audit.rules so that our buffer size wins.
+RULES_FILE = os.environ.get("EACM_RULES_FILE", "/etc/audit/rules.d/eac-monitor.rules")
+LOCK_RULES_FILE = "/etc/audit/rules.d/zz-eac-monitor-lock.rules"   # legacy (1.0)
+SELF_PATH = "/usr/local/sbin/eac-monitor"
+NFT_TABLE = "eacm"
+CGROUP_ROOT = os.environ.get("EACM_CGROUP_ROOT", "/sys/fs/cgroup")
+AUDITD_EXES = ("/usr/sbin/auditd", "/sbin/auditd")
+# kernel modules that the monitor's own nftables filter may load
+NFT_MODULES = {"nf_tables", "nfnetlink", "nft_counter", "nft_limit", "nft_log", "nft_socket",
+               "nf_socket_ipv4", "nf_socket_ipv6", "nf_log_syslog", "nf_log_common",
+               "nf_log_ipv4", "nf_log_ipv6", "nf_defrag_ipv4", "nf_defrag_ipv6"}
+
+DEFAULT_CONF = {
+    "USER": "",
+    "LANGUAGE": "auto",
+    "EAC_BIN": "/usr/local/bin/easyanticheat_eos",
+    "EAC_UNIT": "easyanticheat_eos.service",
+    "SAMPLE_INTERVAL": "5",
+    "BPF_SNAPSHOT": "yes",
+    "RETENTION_DAYS": "3",
+    "EXTRA_GAME_PATHS": "",
+    "LOCK_AUDIT": "no",
+}
+
+# ===================================================================== messages
+MSG = {
+    "en": {
+        "help": """EAC Monitor {version} — see what Easy Anti-Cheat does on your Linux system.
+
+Commands:
+  eac-monitor status                  show the monitoring status
+  eac-monitor reports                 list reports that were not downloaded yet
+  eac-monitor show [ID|latest]        print a report
+  eac-monitor save [ID|latest] [DIR]  copy a report (default: your Downloads)
+  eac-monitor simulate [seconds]      test session without EAC (default 20 s)    [sudo]
+  eac-monitor gen-rules [--install]   print / reinstall the audit rules          [sudo]
+  eac-monitor lock on|off             lock the audit rules during EAC sessions   [sudo]
+  eac-monitor --version
+Used internally by the systemd services: pre, run""",
+        "need_root": "Run with sudo: sudo eac-monitor {args}",
+        "sim_start": "Test session {id}: {secs} s without EAC…",
+        "sim_done": "Done. The report is in {path} — the notification should appear now.",
+        "no_reports": "No pending reports.",
+        "report_not_found": "Report not found: {id}",
+        "saved_to": "Saved: {path}",
+        "report_filename": "eac-report-{id}.txt",
+        "lock_usage": "Usage: sudo eac-monitor lock on|off",
+        "lock_on_ok": "The audit rules are now LOCKED: not even root (so not EAC either) can delete "
+                      "them or stop auditing until reboot.\nAfter every reboot the lock is applied "
+                      "again automatically when EAC starts, after the rules are reloaded.",
+        "lock_on_fail": "Could not lock auditing.",
+        "lock_off": "Locking is disabled.",
+        "lock_off_locked": " The current rules stay locked until the next reboot.",
+        # status
+        "st_auditd": "auditd: {state}",
+        "st_rules": "eacm audit rules loaded: {loaded}/{expected}",
+        "st_audit": "audit state: {state} · events lost since boot: {lost} · buffer: {buf}",
+        "st_audit_0": "auditing DISABLED",
+        "st_audit_1": "active (not locked)",
+        "st_audit_2": "active and LOCKED until reboot",
+        "st_lockcfg": "lock auditing at every EAC start: {v}",
+        "st_unit": "{unit}: {state}",
+        "st_missing": "missing",
+        "st_nft": "nftables (packet-level network monitoring): {state}",
+        "st_available": "available",
+        "st_unavailable": "unavailable",
+        "st_bpftool": "bpftool: {state} (snapshots: {v})",
+        "st_eac_bin": "EAC binary: {path}",
+        "st_eac_missing": " (missing — install the game / EAC first)",
+        "st_eac_unit": "EAC service: {state}",
+        "st_active": "active session: {v}",
+        "st_no": "no",
+        "st_pending": "reports not downloaded: {n}",
+        "st_user": "notification user: {user}",
+        "st_lang": "language: {lang}",
+        # rules
+        "rules_locked": "the audit rules are locked — new rules apply after reboot",
+        "rules_partial": "only {loaded} of {expected} rules were loaded. {msg}",
+        "rules_ok": "{loaded}/{expected} rules loaded",
+        "reload_moved": "the EAC binary moved to {path}",
+        "reload_mounts": "new mounts in sensitive areas",
+        "reload_boot": "first session since the computer started",
+        "reload_missing": "rules were missing",
+        "note_locked_mounts": "The audit rules are locked, so mounts that appeared since then are not "
+                              "covered: {mounts}.",
+        "note_reload_problem": "Reloading the audit rules ({reason}) had problems: {msg}",
+        "note_moved": "The EAC binary moved to {path}; the rules were regenerated ({msg}).",
+        "note_lock_failed": "Locking the audit rules failed: {err}",
+        "note_rules_check_failed": "Checking the audit rules failed: {err}",
+        "note_snapshot_failed": "The integrity snapshot failed: {err}",
+        "note_late": "The monitor started without the pre-EAC snapshot; the integrity baseline was "
+                     "taken after EAC started.",
+        "note_no_pre": "The start snapshot is missing — the integrity comparison was not possible.",
+        "note_integrity_failed": "The integrity comparison failed: {err}",
+        "note_fd_denied": "EAC refused inspection of its file descriptors (it protects its process) — "
+                          "the descriptor section is incomplete.",
+        "note_sampling_error": "Sampling error: {err}",
+        # health
+        "h_auditd_ok": "[OK] auditd running (PID {pid}), {rules}/{expected} eacm rules loaded at start",
+        "h_no_lost": "[OK] no audit events lost",
+        "h_rules_same": "[OK] the audit rules stayed unchanged",
+        "h_locked": "[OK] the audit rules are locked — not even root can change them",
+        "h_samples": "[OK] {samples} samples, {checks} audit checks during the session",
+        "h_nft_ok": "[OK] network filter on the EAC group ({msg})",
+        "h_nft_partial": "[PARTIAL] the nftables network filter did not start: {msg} — socket "
+                         "auditing still applies",
+        "h_caught": "[OK] audit caught the EAC process ({n} events)",
+        "h_late": "[PARTIAL] the integrity baseline was taken after EAC started",
+        "r_rules_partial": "only {loaded} of {expected} audit rules were loaded",
+        "r_start_unreadable": "the audit state could not be read at start",
+        "r_disabled_end": "auditing was DISABLED at the end",
+        "r_lost": "{n} audit events lost (too many at once)",
+        "r_auditd_restart": "the auditd daemon was restarted during the session",
+        "r_rules_changed": "the audit rules changed during the session",
+        "r_end_unreadable": "the audit state could not be read at the end",
+        "r_no_eac_events": "no audit events from the EAC binary — the rules did not catch the "
+                           "process (did the binary path change?)",
+        "r_no_cgroup": "the EAC process was not found in its control group — descriptor and "
+                       "process sampling did not work",
+        "r_analysis": "the analysis failed: {err}",
+        "a_auditctl_fail": "could not read the audit state (auditctl -s failed)",
+        "a_disabled": "kernel auditing was DISABLED during the session",
+        "a_auditd_pid": "the auditd daemon was stopped or restarted (PID {old} → {new})",
+        "a_rules_changed": "the eacm audit rules changed during the session ({old} → {new} rules)",
+        # report
+        "rep_title": "EAC MONITOR REPORT {version}",
+        "rep_test": "  —  🧪 TEST SESSION (no EAC)",
+        "rep_session": "Session {id}",
+        "rep_start": "Started:   {t}",
+        "rep_end": "Ended:     {t}     Duration: {d}",
+        "rep_bin": "EAC binary: {path}",
+        "rep_sha": "SHA-256:   {sha}",
+        "hash_changed": "⚠ CHANGED since the previous session (was {old}…) — probably an update",
+        "hash_same": "unchanged since {since}",
+        "hash_first": "first monitored session — fingerprint saved",
+        "v_ok": "VERDICT: ✅ NOTHING SUSPICIOUS — EAC stayed within expected behaviour.",
+        "v_ok_notable": "         {n} things worth knowing are listed in section 3.",
+        "v_alert": "VERDICT: ⚠️  {n} CRITICAL FINDINGS — see section 2.",
+        "v_incomplete": "VERDICT: ❓ MONITORING INCOMPLETE — the results are not complete",
+        "v_incomplete_alerts": " ({n} critical findings anyway)",
+        "sec_integrity": "1. Monitoring integrity",
+        "sec_critical": "2. CRITICAL FINDINGS",
+        "sec_notable": "3. WORTH KNOWING (normal for an anti-cheat, but good to know)",
+        "sec_summary": "4. EAC activity summary",
+        "sec_details": "5. Details",
+        "sec_limits": "6. What this monitor CANNOT see",
+        "sec_events": "7. EAC audit events (interpreted, bpf calls omitted)",
+        "none": "(none)",
+        "nothing": "(nothing)",
+        "and_more": "… and {n} more",
+        "problem": "[PROBLEM]",
+        "note": "[NOTE]",
+        "sum_tree": "Processes in the EAC tree:",
+        "sum_events": "Audit events attributed to EAC:",
+        "sum_starts": "Service starts:",
+        "sum_own": "Writes in its own folder:",
+        "sum_game": "Game file accesses:",
+        "sum_sensitive": "Accesses to sensitive areas:",
+        "sum_other_writes": "Writes elsewhere:",
+        "sum_children": "Processes launched:",
+        "sum_sockets": "Network sockets created:",
+        "sum_packets": "Network packets (firewall):",
+        "sum_packets_val": "{out} sent / {inn} received",
+        "sum_inventory": "Other processes inspected:",
+        "sum_ptrace": "ptrace operations:",
+        "sum_mem_read": "Memory reads of other processes:",
+        "sum_mem_write": "Memory writes to other processes:",
+        "sum_bpf": "eBPF calls (bpf):",
+        "sum_bpf_progs": "eBPF programs loaded by EAC:",
+        "sum_files": "{n} ({files} files)",
+        "d_own": "Files written in its own folder",
+        "d_game": "Game files accessed (legitimate: game integrity verification)",
+        "d_info": "Information (not alerts)",
+        "d_proc": "EAC process state (sampling)",
+        "d_fd": "File descriptors held by EAC (sampled every {s} s; count = samples)",
+        "d_bpf_cmds": "eBPF commands used by EAC",
+        "d_bpf_progs": "eBPF programs (bpftool)",
+        "d_journal": "EAC service log (journalctl)",
+        "d_game_net": "Where the game communicated (informative — encrypted traffic, cannot be "
+                      "inspected)",
+        "d_persist": "System changes made by other programs during the session (audit)",
+        "lim1": "• Data sent through the game: EAC talks to the game over a local socket, and the game\n"
+                "  to Epic's servers over encrypted traffic. Anything could leave on that channel.",
+        "lim2": "• What the eBPF programs read inside the kernel once loaded (you only see that they\n"
+                "  exist and where they hook).",
+        "lim3": "• Ordinary reads outside sensitive areas (e.g. /etc, /usr) are not recorded.",
+        "lim4": "• File descriptors and processes are sampled periodically; important events are\n"
+                "  recorded continuously by audit.",
+        "lim5": "• Operations done through io_uring (if it is used, it is reported as critical).",
+        "lim6": "• Brief reads of other processes' private /proc data (e.g. /proc/<pid>/environ):\n"
+                "  they are only seen if the file is still open when EAC is sampled. Memory access\n"
+                "  through ptrace / process_vm_* is always recorded.",
+        "lines_truncated": "… list truncated at {n} events",
+        "p_proc": "PID {pid} {comm} — {exe} (parent {ppid})",
+        "p_mem": "Peak RAM {rss} kB · peak threads {threads}",
+        "p_caps": "Effective capabilities: {cap}",
+        "p_caps_full": " (ALL — full root)",
+        "p_sec": "Seccomp: {seccomp} · NoNewPrivs: {nnp}",
+        "b_prog": "id {id} type {type} name {name}",
+        "b_unconfirmed": " (loaded during the session, owner not confirmed)",
+        "b_link": "link: {desc}",
+        "b_none": "(no snapshot — EAC did not run long enough)",
+        "b_err": "bpftool ({label}): {err}",
+        "b_disabled": "(bpftool snapshots are disabled or bpftool is missing)",
+        "b_after_stop": "after stop",
+        "pid_unknown": "PID {pid} (could not be identified)",
+        "pid_none": "unknown PID",
+        "game_net_line": "{comm} → {peer}{n}",
+        "fd_owner": "  ← {desc}",
+        # modes / small words
+        "mode_read": "read",
+        "mode_write": "write",
+        "mode_open": "open (mode unknown)",
+        "failed_blocked": ", FAILED — blocked",
+        "failed": " (failed)",
+        "pkt_sent": "sent",
+        "pkt_recv": "received",
+        # critical findings
+        "f_sensitive": "Access to {label}: {path} ({mode}{failed}){n}",
+        "f_write_other": "Write outside its own folders: {path}{failed}{n}",
+        "f_sys_write": "Write in /sys (kernel/hardware settings): {path}{failed}{n}",
+        "f_proc_secret": "Read private /proc data of another process: {desc} {subs}",
+        "f_proc_write": "Wrote to /proc of another process: {desc} {subs}",
+        "f_device": "Device: {label} — {path} ({mode}){n}",
+        "f_mod": "{action}: {path}{failed}{n}",
+        "f_child": "Launched a process at {t}: {cmd} (exe {exe}, PID {pid}, parent {ppid}){failed}",
+        "f_sock": "Created a network socket: {fam} {typ}{failed}{n}",
+        "f_connect": "Connected to {dest}{failed}{n}",
+        "f_bind": "Opened port {dest}{failed}{n}",
+        "f_netlink": "netlink socket: {label}{n}",
+        "f_unix_session": "Connected to a socket of your desktop session: {path}{failed}{n}",
+        "f_mem_read": "Read the memory of {desc}{failed}{n}",
+        "f_mem_write": "WROTE to the memory of {desc}{failed}{n}",
+        "f_ptrace_other": "ptrace on a process that is not the game — {desc}: {ops}",
+        "f_pidfd_other": "Took a file descriptor from {desc} (pidfd_getfd){n}",
+        "f_iouring": "Used io_uring{n} — io_uring operations can bypass auditing (blind spot)",
+        "f_kern": "Kernel/system operation: {name} {detail}{failed}{n}",
+        "f_memfd_secret": "Secret memory (hidden even from root){n}",
+        "f_fanotify": "File access monitoring through fanotify {detail}{n}",
+        "f_perf_all": "perf_event_open on ALL processes (system-wide profiling){n}",
+        "f_perf_other": "perf_event_open (profiling) on {desc}{n}",
+        "f_inotify_sens": "Watches changes to {path} (inotify){n}",
+        "f_bpf_pin": "Pinned eBPF objects in /sys/fs/bpf (they can survive after it stops){n}",
+        "f_bpf_left": "eBPF programs loaded by EAC were NOT unloaded by the end: {ids}",
+        "f_b32": "32-bit system call ({name}) — a technique to bypass auditing{n}",
+        "f_eacbin": "The EAC binary/service was modified during the session by {who}: {paths}",
+        "f_selfmod": "The monitor or its configuration was modified by {who}",
+        "f_auditlog": "The audit log was touched by {who}: {sc} {paths}",
+        "f_config_change": "The audit configuration changed at {t}: op={op} key={key}{who}",
+        "f_daemon": "auditd event {type} at {t}",
+        "f_integ": "System file {kind}: {path} — {who}",
+        "kind_created": "created",
+        "kind_deleted": "deleted",
+        "kind_modified": "modified",
+        "kind_perm": "permissions/owner changed",
+        "who_eac": "modified by EAC",
+        "who_pkg": "modified by the package manager (update)",
+        "who_other": "modified by {who}",
+        "who_unknown": "unknown author (no audit event)",
+        "s_module_new": "New kernel module: {x}",
+        "s_module_gone": "Kernel module removed: {x}",
+        "s_pin_new": "New eBPF object pinned in /sys/fs/bpf: {x}",
+        "s_pin_gone": "eBPF object unpinned from /sys/fs/bpf: {x}",
+        "s_port_new": "New port opened by root: {x}",
+        "s_port_gone": "Port closed (root): {x}",
+        "s_mount_new": "New mount: {x}",
+        "s_mount_gone": "Mount removed: {x}",
+        "s_sysctl": "Kernel setting {k}: {a} → {b}",
+        "s_lockdown": "Kernel lockdown: {a} → {b}",
+        "s_nft_table_new": "New firewall table: {x}",
+        "s_nft_table_gone": "Firewall table removed: {x}",
+        "s_nft_changed": "The firewall rules (nftables) changed during the session",
+        "s_audit_rules": "The eacm audit rules differ: {a} → {b} rules",
+        "f_nft_packets": "The firewall saw EAC network traffic: {out} packets sent ({outb} B), "
+                         "{inn} received",
+        "f_net_packet": "EAC packet: {line}",
+        "f_inet_held": "EAC held a {proto} network socket {local} → {remote} open (seen in {n} "
+                       "samples)",
+        "f_fd_sensitive": "EAC held a file from {label} open: {path}",
+        "f_fd_device": "EAC held {label} open: {path}",
+        "f_foreign_proc": "Foreign process in the EAC group: {comm} [PID {pid}] {exe}",
+        "f_bpf_leftover": "eBPF program loaded during the session and still active after EAC "
+                          "stopped: id {id} type {type} name {name}",
+        # worth knowing
+        "n_inventory": "Inspected other running programs (/proc): {n} processes — {names}",
+        "n_ptrace_game": "Attached to the game process {desc} with ptrace: {ops}",
+        "n_ptrace_unknown": "ptrace on a process that could not be identified ({desc}): {ops}",
+        "n_injection": " — syscall injection: the anti-cheat makes the game run operations on its "
+                       "behalf",
+        "n_mem_game": "Read the memory of the game ({desc}){n}",
+        "n_mem_unknown": "Read the memory of a process that could not be identified ({desc}){n}",
+        "n_mem_write_game": "Wrote to the memory of the game ({desc}){n}",
+        "n_proc_game": "Accessed /proc of the game ({desc}): {subs}",
+        "n_pidfd_game": "Took a file descriptor from the game ({desc}) with pidfd_getfd{n}",
+        "n_pidfd_unknown": "Took a file descriptor from another process with pidfd_getfd (process "
+                           "could not be identified){n}",
+        "n_bpf_progs": "Loaded {n} eBPF program(s) into the kernel{names}",
+        "n_bpf_explain": "   These kernel hooks can observe activity on the whole system (for example "
+                         "every file open and program start) while the game runs.",
+        "n_netlink": "netlink socket: {label}{n}",
+        "n_perf_game": "perf_event_open (profiling) on the game ({desc}){n}",
+        "n_eac_updated": "The EAC binary changed since the previous session (probably an update)",
+        "ops_peek": "read memory ×{n}",
+        "ops_poke": "wrote memory ×{n}",
+        "ops_syscall": "ran system calls ×{n}",
+        "ops_getregs": "read registers ×{n}",
+        "ops_setregs": "changed registers ×{n}",
+        "ops_attach": "attached",
+        "ops_detach": "detached",
+        "ops_cont": "resumed ×{n}",
+        "ops_other": "{req} ×{n}",
+        # information
+        "i_reads_dir": "Opened {n} files in {dir}{hint}",
+        "i_hint_libs": " (libraries loaded by the game — module verification)",
+        "i_memfd_open": "Opened memfd objects ×{n}",
+        "i_device": "Device: {label} — {path} ({mode}){n}",
+        "i_unix": "Local socket ({name}): {path}{failed}{n}",
+        "i_netlink": "netlink socket: {label}{n}",
+        "i_memfd_create": "Created anonymous memory files (memfd_create) ×{n}",
+        "i_keys": "Kernel keyring operations ×{n}",
+        "i_userfaultfd": "userfaultfd{n}",
+        "i_inotify": "Watches changes to {path} (inotify){n}",
+        "i_perf_self": "perf_event_open on its own process{n}",
+        "i_madvise": "process_madvise{n}",
+        "i_listen": "listen() calls ×{n}",
+        "i_proc_self": "Read/wrote its own /proc entries ×{n}",
+        # labels
+        "lab_wifi": "your Wi-Fi / VPN passwords",
+        "lab_ssh_sys": "the system SSH keys",
+        "lab_wg": "the WireGuard keys",
+        "lab_tls": "the private TLS keys",
+        "lab_shadow": "the password hashes",
+        "lab_gshadow": "the group passwords",
+        "lab_sudoers": "the sudo configuration",
+        "lab_opasswd": "old passwords",
+        "lab_auditcfg": "the audit configuration",
+        "lab_auditlog": "the audit log (what this monitor records)",
+        "lab_tailscale": "the Tailscale keys",
+        "lab_docker": "Docker data",
+        "lab_bt": "the Bluetooth pairing keys",
+        "lab_cron": "crontabs",
+        "lab_runuser": "your desktop session (D-Bus, keyring)",
+        "lab_root": "root's home",
+        "lab_home": "your personal files",
+        "lab_mnt": "mounted disks (/mnt)",
+        "lab_media": "external media",
+        "lab_srv": "/srv",
+        "dev_input": "your keyboard / mouse / controller (input devices)",
+        "dev_uinput": "input injection (uinput)",
+        "dev_hidraw": "raw HID devices",
+        "dev_video": "the camera",
+        "dev_snd": "the audio devices (microphone)",
+        "dev_mem": "physical memory / hardware ports",
+        "dev_kcore": "kernel memory (/proc/kcore)",
+        "dev_disk": "the disk directly (bypasses file permissions)",
+        "dev_tpm": "the TPM (Secure Boot attestation)",
+        "dev_dri": "the graphics card (DRI)",
+        "dev_nvidia": "the NVIDIA graphics card",
+        "nl_0": "ROUTE (network configuration)",
+        "nl_4": "SOCK_DIAG (lists all network sockets)",
+        "nl_6": "XFRM (IPsec)",
+        "nl_9": "AUDIT — can read or change auditing",
+        "nl_11": "CONNECTOR (process events)",
+        "nl_12": "NETFILTER — can read or change the firewall",
+        "nl_15": "KOBJECT_UEVENT (device events)",
+        "nl_16": "GENERIC",
+        "nl_other": "protocol {p}",
+        "act_deleted": "Deleted",
+        "act_renamed": "Renamed",
+        "act_mkdir": "Created directory",
+        "act_rmdir": "Removed directory",
+        "act_hardlink": "Created hard link",
+        "act_symlink": "Created symlink",
+        "act_mknod": "Created device node",
+        "act_truncate": "Truncated",
+        "act_chmod": "Changed permissions",
+        "act_chown": "Changed owner",
+        "act_setxattr": "Changed extended attributes",
+        "act_rmxattr": "Removed extended attributes",
+        "act_utime": "Changed file timestamp",
+        "fd_nopath": "(via file descriptor, no path)",
+        # summary for the notification
+        "sm_test": "🧪 Test — ",
+        "sm_title_ok": "{pre}✅ EAC Monitor: nothing suspicious",
+        "sm_title_alert": "{pre}⚠️ EAC Monitor: {n} critical findings",
+        "sm_title_incomplete": "{pre}❓ EAC Monitor: monitoring incomplete",
+        "sm_session": "Session {span}",
+        "sm_ok_body": "{session} · 0 critical · {notable} worth knowing · {net}",
+        "sm_net_packets": "0 network packets",
+        "sm_net_sockets": "no network sockets",
+        "sm_more_alerts": "{n} critical findings",
+        "sm_eac_updated": "EAC binary changed (update?)",
+        "sm_error_title": "❓ EAC Monitor: the report could not be generated",
+        "sm_error_body": "Internal error at the end of the session — details are in the report",
+        "rep_error": "Error while generating the report:",
+    },
+    "ro": {
+        "help": """EAC Monitor {version} — vezi ce face Easy Anti-Cheat pe sistemul tău Linux.
+
+Comenzi:
+  eac-monitor status                  starea monitorizării
+  eac-monitor reports                 rapoartele încă nedescărcate
+  eac-monitor show [ID|latest]        afișează un raport
+  eac-monitor save [ID|latest] [DIR]  copiază un raport (implicit: Downloads)
+  eac-monitor simulate [secunde]      sesiune de test fără EAC (implicit 20 s)   [sudo]
+  eac-monitor gen-rules [--install]   afișează / reinstalează regulile audit     [sudo]
+  eac-monitor lock on|off             blochează regulile audit în sesiunile EAC  [sudo]
+  eac-monitor --version
+Folosite intern de serviciile systemd: pre, run""",
+        "need_root": "Rulează cu sudo: sudo eac-monitor {args}",
+        "sim_start": "Sesiune de test {id}: {secs} s fără EAC…",
+        "sim_done": "Gata. Raportul e în {path} — notificarea ar trebui să apară acum.",
+        "no_reports": "Niciun raport nedescărcat.",
+        "report_not_found": "Raportul nu a fost găsit: {id}",
+        "saved_to": "Salvat: {path}",
+        "report_filename": "eac-raport-{id}.txt",
+        "lock_usage": "Folosire: sudo eac-monitor lock on|off",
+        "lock_on_ok": "Regulile audit sunt acum BLOCATE: nici root (deci nici EAC) nu le mai poate "
+                      "șterge sau opri auditul până la reboot.\nDupă fiecare reboot, blocarea se "
+                      "reaplică automat la pornirea EAC, după reîncărcarea regulilor.",
+        "lock_on_fail": "Nu s-a putut bloca auditul.",
+        "lock_off": "Blocarea a fost dezactivată.",
+        "lock_off_locked": " Regulile curente rămân blocate până la următorul reboot.",
+        "st_auditd": "auditd: {state}",
+        "st_rules": "reguli audit eacm încărcate: {loaded}/{expected}",
+        "st_audit": "stare audit: {state} · evenimente pierdute de la boot: {lost} · buffer: {buf}",
+        "st_audit_0": "audit DEZACTIVAT",
+        "st_audit_1": "activ (neblocat)",
+        "st_audit_2": "activ și BLOCAT până la reboot",
+        "st_lockcfg": "blocare automată la pornirea EAC: {v}",
+        "st_unit": "{unit}: {state}",
+        "st_missing": "lipsă",
+        "st_nft": "nftables (rețea la nivel de pachet): {state}",
+        "st_available": "disponibil",
+        "st_unavailable": "indisponibil",
+        "st_bpftool": "bpftool: {state} (instantanee: {v})",
+        "st_eac_bin": "binar EAC: {path}",
+        "st_eac_missing": " (lipsă — instalează întâi jocul / EAC)",
+        "st_eac_unit": "serviciu EAC: {state}",
+        "st_active": "sesiune activă: {v}",
+        "st_no": "nu",
+        "st_pending": "rapoarte nedescărcate: {n}",
+        "st_user": "utilizator notificări: {user}",
+        "st_lang": "limbă: {lang}",
+        "rules_locked": "regulile audit sunt blocate — noile reguli se aplică după reboot",
+        "rules_partial": "doar {loaded} din {expected} reguli s-au încărcat. {msg}",
+        "rules_ok": "{loaded}/{expected} reguli încărcate",
+        "reload_moved": "binarul EAC s-a mutat în {path}",
+        "reload_mounts": "montări noi în zonele sensibile",
+        "reload_boot": "prima sesiune după pornirea calculatorului",
+        "reload_missing": "lipseau reguli",
+        "note_locked_mounts": "Regulile audit sunt blocate, așa că montările apărute între timp nu "
+                              "sunt acoperite: {mounts}.",
+        "note_reload_problem": "Reîncărcarea regulilor audit ({reason}) a avut probleme: {msg}",
+        "note_moved": "Binarul EAC s-a mutat în {path}; regulile au fost regenerate ({msg}).",
+        "note_lock_failed": "Blocarea regulilor audit a eșuat: {err}",
+        "note_rules_check_failed": "Verificarea regulilor audit a eșuat: {err}",
+        "note_snapshot_failed": "Instantaneul de integritate a eșuat: {err}",
+        "note_late": "Monitorul a pornit fără instantaneul de dinainte de EAC; referința de "
+                     "integritate a fost luată după pornirea EAC.",
+        "note_no_pre": "Lipsește instantaneul de început — comparația de integritate nu a fost "
+                       "posibilă.",
+        "note_integrity_failed": "Comparația de integritate a eșuat: {err}",
+        "note_fd_denied": "EAC a refuzat inspectarea descriptorilor săi (își protejează procesul) — "
+                          "secțiunea de descriptori e incompletă.",
+        "note_sampling_error": "Eroare de eșantionare: {err}",
+        "h_auditd_ok": "[OK] auditd activ (PID {pid}), {rules}/{expected} reguli eacm încărcate la "
+                       "început",
+        "h_no_lost": "[OK] niciun eveniment audit pierdut",
+        "h_rules_same": "[OK] regulile audit au rămas neschimbate",
+        "h_locked": "[OK] regulile audit sunt blocate — nici root nu le poate schimba",
+        "h_samples": "[OK] {samples} eșantioane, {checks} verificări ale auditului în timpul "
+                     "sesiunii",
+        "h_nft_ok": "[OK] filtrul de rețea pe grupul EAC ({msg})",
+        "h_nft_partial": "[PARȚIAL] filtrul de rețea nftables nu a pornit: {msg} — rămâne auditul "
+                         "socket-urilor",
+        "h_caught": "[OK] auditul a prins procesul EAC ({n} evenimente)",
+        "h_late": "[PARȚIAL] referința de integritate a fost luată după pornirea EAC",
+        "r_rules_partial": "doar {loaded} din {expected} reguli audit erau încărcate",
+        "r_start_unreadable": "starea auditului nu a putut fi citită la început",
+        "r_disabled_end": "auditul era DEZACTIVAT la final",
+        "r_lost": "{n} evenimente audit pierdute (prea multe deodată)",
+        "r_auditd_restart": "daemonul auditd a fost repornit în timpul sesiunii",
+        "r_rules_changed": "regulile audit s-au schimbat în timpul sesiunii",
+        "r_end_unreadable": "starea auditului nu a putut fi citită la final",
+        "r_no_eac_events": "niciun eveniment audit de la binarul EAC — regulile nu au prins "
+                           "procesul (calea binarului s-a schimbat?)",
+        "r_no_cgroup": "procesul EAC nu a fost găsit în grupul lui de control — eșantionarea "
+                       "descriptorilor și a proceselor nu a funcționat",
+        "r_analysis": "analiza a eșuat: {err}",
+        "a_auditctl_fail": "nu am putut citi starea auditului (auditctl -s a eșuat)",
+        "a_disabled": "auditul kernelului a fost DEZACTIVAT în timpul sesiunii",
+        "a_auditd_pid": "daemonul auditd a fost oprit sau repornit (PID {old} → {new})",
+        "a_rules_changed": "regulile audit eacm s-au schimbat în timpul sesiunii ({old} → {new} "
+                           "reguli)",
+        "rep_title": "RAPORT EAC MONITOR {version}",
+        "rep_test": "  —  🧪 SESIUNE DE TEST (fără EAC)",
+        "rep_session": "Sesiunea {id}",
+        "rep_start": "Început:   {t}",
+        "rep_end": "Sfârșit:   {t}     Durată: {d}",
+        "rep_bin": "Binar EAC: {path}",
+        "rep_sha": "SHA-256:   {sha}",
+        "hash_changed": "⚠ s-a SCHIMBAT față de sesiunea anterioară (era {old}…) — probabil update",
+        "hash_same": "neschimbat de la {since}",
+        "hash_first": "prima sesiune monitorizată — amprenta a fost salvată",
+        "v_ok": "VERDICT: ✅ NIMIC SUSPECT — EAC a rămas în limitele așteptate.",
+        "v_ok_notable": "         {n} lucruri de știut sunt în secțiunea 3.",
+        "v_alert": "VERDICT: ⚠️  {n} PROBLEME CRITICE — vezi secțiunea 2.",
+        "v_incomplete": "VERDICT: ❓ MONITORIZARE INCOMPLETĂ — rezultatele nu sunt complete",
+        "v_incomplete_alerts": " ({n} probleme critice găsite totuși)",
+        "sec_integrity": "1. Integritatea monitorizării",
+        "sec_critical": "2. PROBLEME CRITICE",
+        "sec_notable": "3. DE ȘTIUT (normal pentru un anti-cheat, dar bine de știut)",
+        "sec_summary": "4. Rezumat activitate EAC",
+        "sec_details": "5. Detalii",
+        "sec_limits": "6. Ce NU poate vedea acest monitor",
+        "sec_events": "7. Evenimente audit ale EAC (interpretate, fără apelurile bpf)",
+        "none": "(niciuna)",
+        "nothing": "(nimic)",
+        "and_more": "… și încă {n}",
+        "problem": "[PROBLEMĂ]",
+        "note": "[NOTĂ]",
+        "sum_tree": "Procese în arborele EAC:",
+        "sum_events": "Evenimente audit atribuite EAC:",
+        "sum_starts": "Porniri ale serviciului:",
+        "sum_own": "Scrieri în folderul propriu:",
+        "sum_game": "Accese la fișierele jocului:",
+        "sum_sensitive": "Accese în zone sensibile:",
+        "sum_other_writes": "Scrieri în alte locuri:",
+        "sum_children": "Procese lansate:",
+        "sum_sockets": "Socket-uri de rețea create:",
+        "sum_packets": "Pachete de rețea (firewall):",
+        "sum_packets_val": "{out} trimise / {inn} primite",
+        "sum_inventory": "Alte procese inspectate:",
+        "sum_ptrace": "Operații ptrace:",
+        "sum_mem_read": "Citiri din memoria altor procese:",
+        "sum_mem_write": "Scrieri în memoria altor procese:",
+        "sum_bpf": "Apeluri eBPF (bpf):",
+        "sum_bpf_progs": "Programe eBPF încărcate de EAC:",
+        "sum_files": "{n} ({files} fișiere)",
+        "d_own": "Fișiere scrise în folderul propriu",
+        "d_game": "Fișierele jocului accesate (legitim: verificarea integrității jocului)",
+        "d_info": "Informații (nu sunt alerte)",
+        "d_proc": "Starea procesului EAC (eșantionare)",
+        "d_fd": "Descriptori deschiși de EAC (eșantionați la fiecare {s} s; număr = eșantioane)",
+        "d_bpf_cmds": "Comenzi eBPF folosite de EAC",
+        "d_bpf_progs": "Programe eBPF (bpftool)",
+        "d_journal": "Jurnalul serviciului EAC (journalctl)",
+        "d_game_net": "Unde a comunicat jocul (informativ — trafic criptat, nu poate fi inspectat)",
+        "d_persist": "Modificări de sistem făcute de alte programe în timpul sesiunii (audit)",
+        "lim1": "• Datele trimise prin joc: EAC vorbește cu jocul printr-un socket local, iar jocul\n"
+                "  cu serverele Epic prin trafic criptat. Pe acest canal poate pleca orice.",
+        "lim2": "• Ce citesc programele eBPF în kernel după ce sunt încărcate (vezi doar că există\n"
+                "  și unde se atașează).",
+        "lim3": "• Citirile obișnuite în afara zonelor sensibile (ex. /etc, /usr) nu sunt înregistrate.",
+        "lim4": "• Descriptorii și procesele sunt eșantionate periodic; evenimentele importante sunt\n"
+                "  însă înregistrate continuu de audit.",
+        "lim5": "• Operațiile făcute prin io_uring (dacă apare, e semnalat ca problemă critică).",
+        "lim6": "• Citirile scurte din datele private /proc ale altor procese (ex. /proc/<pid>/environ):\n"
+                "  se văd doar dacă fișierul e încă deschis la eșantionare. Accesul la memorie prin\n"
+                "  ptrace / process_vm_* e înregistrat mereu.",
+        "lines_truncated": "… listă trunchiată la {n} evenimente",
+        "p_proc": "PID {pid} {comm} — {exe} (părinte {ppid})",
+        "p_mem": "RAM maxim {rss} kB · fire de execuție maxim {threads}",
+        "p_caps": "Capabilități efective: {cap}",
+        "p_caps_full": " (TOATE — root complet)",
+        "p_sec": "Seccomp: {seccomp} · NoNewPrivs: {nnp}",
+        "b_prog": "id {id} tip {type} nume {name}",
+        "b_unconfirmed": " (încărcat în timpul sesiunii, proprietar neconfirmat)",
+        "b_link": "legătură: {desc}",
+        "b_none": "(niciun instantaneu — EAC nu a rulat suficient)",
+        "b_err": "bpftool ({label}): {err}",
+        "b_disabled": "(instantaneele bpftool sunt dezactivate sau bpftool lipsește)",
+        "b_after_stop": "după oprire",
+        "pid_unknown": "PID {pid} (neidentificat)",
+        "pid_none": "PID necunoscut",
+        "game_net_line": "{comm} → {peer}{n}",
+        "fd_owner": "  ← {desc}",
+        "mode_read": "citire",
+        "mode_write": "scriere",
+        "mode_open": "deschidere (mod necunoscut)",
+        "failed_blocked": ", EȘUAT — blocat",
+        "failed": " (eșuat)",
+        "pkt_sent": "trimis",
+        "pkt_recv": "primit",
+        "f_sensitive": "Acces la {label}: {path} ({mode}{failed}){n}",
+        "f_write_other": "Scriere în afara folderelor proprii: {path}{failed}{n}",
+        "f_sys_write": "Scriere în /sys (setări kernel/hardware): {path}{failed}{n}",
+        "f_proc_secret": "A citit date private din /proc ale altui proces: {desc} {subs}",
+        "f_proc_write": "A scris în /proc al altui proces: {desc} {subs}",
+        "f_device": "Dispozitiv: {label} — {path} ({mode}){n}",
+        "f_mod": "{action}: {path}{failed}{n}",
+        "f_child": "A lansat un proces la {t}: {cmd} (exe {exe}, PID {pid}, părinte {ppid}){failed}",
+        "f_sock": "A creat un socket de rețea: {fam} {typ}{failed}{n}",
+        "f_connect": "S-a conectat la {dest}{failed}{n}",
+        "f_bind": "A deschis portul {dest}{failed}{n}",
+        "f_netlink": "Socket netlink: {label}{n}",
+        "f_unix_session": "S-a conectat la un socket din sesiunea ta grafică: {path}{failed}{n}",
+        "f_mem_read": "A citit memoria procesului {desc}{failed}{n}",
+        "f_mem_write": "A SCRIS în memoria procesului {desc}{failed}{n}",
+        "f_ptrace_other": "ptrace pe un proces care nu e jocul — {desc}: {ops}",
+        "f_pidfd_other": "A preluat un descriptor de la {desc} (pidfd_getfd){n}",
+        "f_iouring": "A folosit io_uring{n} — operațiile prin io_uring pot ocoli auditul (punct orb)",
+        "f_kern": "Operație de kernel/sistem: {name} {detail}{failed}{n}",
+        "f_memfd_secret": "Memorie secretă (ascunsă chiar și de root){n}",
+        "f_fanotify": "Monitorizarea accesului la fișiere prin fanotify {detail}{n}",
+        "f_perf_all": "perf_event_open pe TOATE procesele (profilare la nivel de sistem){n}",
+        "f_perf_other": "perf_event_open (profilare) pe {desc}{n}",
+        "f_inotify_sens": "Urmărește modificările lui {path} (inotify){n}",
+        "f_bpf_pin": "A fixat obiecte eBPF în /sys/fs/bpf (pot rămâne după oprire){n}",
+        "f_bpf_left": "Programe eBPF încărcate de EAC care NU au fost descărcate până la final: {ids}",
+        "f_b32": "Apel de sistem pe 32 de biți ({name}) — tehnică de ocolire a auditului{n}",
+        "f_eacbin": "Binarul/serviciul EAC a fost modificat în timpul sesiunii de {who}: {paths}",
+        "f_selfmod": "Monitorul sau configurarea lui au fost modificate de {who}",
+        "f_auditlog": "Jurnalul audit a fost atins de {who}: {sc} {paths}",
+        "f_config_change": "Configurația audit s-a schimbat la {t}: op={op} key={key}{who}",
+        "f_daemon": "Eveniment auditd {type} la {t}",
+        "f_integ": "Fișier de sistem {kind}: {path} — {who}",
+        "kind_created": "creat",
+        "kind_deleted": "șters",
+        "kind_modified": "modificat",
+        "kind_perm": "cu permisiuni/proprietar schimbate",
+        "who_eac": "modificat de EAC",
+        "who_pkg": "modificat de managerul de pachete (update)",
+        "who_other": "modificat de {who}",
+        "who_unknown": "autor necunoscut (fără eveniment audit)",
+        "s_module_new": "Modul de kernel nou: {x}",
+        "s_module_gone": "Modul de kernel scos: {x}",
+        "s_pin_new": "Obiect eBPF nou fixat în /sys/fs/bpf: {x}",
+        "s_pin_gone": "Obiect eBPF scos din /sys/fs/bpf: {x}",
+        "s_port_new": "Port nou deschis de root: {x}",
+        "s_port_gone": "Port închis (root): {x}",
+        "s_mount_new": "Montare nouă: {x}",
+        "s_mount_gone": "Montare dispărută: {x}",
+        "s_sysctl": "Setare kernel {k}: {a} → {b}",
+        "s_lockdown": "Kernel lockdown: {a} → {b}",
+        "s_nft_table_new": "Tabel firewall nou: {x}",
+        "s_nft_table_gone": "Tabel firewall dispărut: {x}",
+        "s_nft_changed": "Regulile firewall (nftables) s-au schimbat în timpul sesiunii",
+        "s_audit_rules": "Regulile audit eacm diferă: {a} → {b} reguli",
+        "f_nft_packets": "Firewall-ul a văzut trafic de rețea al EAC: {out} pachete trimise "
+                         "({outb} B), {inn} primite",
+        "f_net_packet": "Pachet EAC: {line}",
+        "f_inet_held": "EAC a ținut deschis un socket de rețea {proto} {local} → {remote} (văzut în "
+                       "{n} eșantioane)",
+        "f_fd_sensitive": "EAC a ținut deschis un fișier din {label}: {path}",
+        "f_fd_device": "EAC a ținut deschis {label}: {path}",
+        "f_foreign_proc": "Proces străin în grupul EAC: {comm} [PID {pid}] {exe}",
+        "f_bpf_leftover": "Program eBPF încărcat în timpul sesiunii și încă activ după oprirea EAC: "
+                          "id {id} tip {type} nume {name}",
+        "n_inventory": "A inspectat alte programe care rulau (/proc): {n} procese — {names}",
+        "n_ptrace_game": "S-a atașat la procesul jocului {desc} cu ptrace: {ops}",
+        "n_ptrace_unknown": "ptrace pe un proces care nu a putut fi identificat ({desc}): {ops}",
+        "n_injection": " — injectare de apeluri de sistem: anti-cheat-ul pune jocul să execute "
+                       "operații în numele lui",
+        "n_mem_game": "A citit memoria jocului ({desc}){n}",
+        "n_mem_unknown": "A citit memoria unui proces neidentificat ({desc}){n}",
+        "n_mem_write_game": "A scris în memoria jocului ({desc}){n}",
+        "n_proc_game": "A accesat /proc al jocului ({desc}): {subs}",
+        "n_pidfd_game": "A preluat un descriptor de la joc ({desc}) cu pidfd_getfd{n}",
+        "n_pidfd_unknown": "A preluat un descriptor de la alt proces cu pidfd_getfd (procesul nu a "
+                           "putut fi identificat){n}",
+        "n_bpf_progs": "A încărcat {n} program(e) eBPF în kernel{names}",
+        "n_bpf_explain": "   Acești „senzori” din kernel pot observa activitatea de pe tot sistemul "
+                         "(de exemplu fiecare fișier deschis și fiecare program pornit) cât rulează "
+                         "jocul.",
+        "n_netlink": "Socket netlink: {label}{n}",
+        "n_perf_game": "perf_event_open (profilare) pe joc ({desc}){n}",
+        "n_eac_updated": "Binarul EAC s-a schimbat față de sesiunea anterioară (probabil update)",
+        "ops_peek": "a citit memorie ×{n}",
+        "ops_poke": "a scris în memorie ×{n}",
+        "ops_syscall": "a rulat apeluri de sistem ×{n}",
+        "ops_getregs": "a citit registre ×{n}",
+        "ops_setregs": "a schimbat registre ×{n}",
+        "ops_attach": "s-a atașat",
+        "ops_detach": "s-a desprins",
+        "ops_cont": "l-a reluat ×{n}",
+        "ops_other": "{req} ×{n}",
+        "i_reads_dir": "A deschis {n} fișiere din {dir}{hint}",
+        "i_hint_libs": " (biblioteci încărcate de joc — verificarea modulelor)",
+        "i_memfd_open": "A deschis obiecte memfd ×{n}",
+        "i_device": "Dispozitiv: {label} — {path} ({mode}){n}",
+        "i_unix": "Socket local ({name}): {path}{failed}{n}",
+        "i_netlink": "Socket netlink: {label}{n}",
+        "i_memfd_create": "A creat fișiere anonime în memorie (memfd_create) ×{n}",
+        "i_keys": "Operații cu cheile kernelului ×{n}",
+        "i_userfaultfd": "userfaultfd{n}",
+        "i_inotify": "Urmărește modificările lui {path} (inotify){n}",
+        "i_perf_self": "perf_event_open pe propriul proces{n}",
+        "i_madvise": "process_madvise{n}",
+        "i_listen": "Apeluri listen() ×{n}",
+        "i_proc_self": "A citit/scris propriile intrări /proc ×{n}",
+        "lab_wifi": "parolele Wi-Fi / VPN",
+        "lab_ssh_sys": "cheile SSH ale sistemului",
+        "lab_wg": "cheile WireGuard",
+        "lab_tls": "cheile TLS private",
+        "lab_shadow": "hash-urile parolelor",
+        "lab_gshadow": "parolele de grup",
+        "lab_sudoers": "configurarea sudo",
+        "lab_opasswd": "parolele vechi",
+        "lab_auditcfg": "configurarea audit",
+        "lab_auditlog": "jurnalul audit (ce înregistrează monitorul)",
+        "lab_tailscale": "cheile Tailscale",
+        "lab_docker": "datele Docker",
+        "lab_bt": "cheile de împerechere Bluetooth",
+        "lab_cron": "crontab-urile",
+        "lab_runuser": "sesiunea ta grafică (D-Bus, keyring)",
+        "lab_root": "home-ul root",
+        "lab_home": "fișierele tale personale",
+        "lab_mnt": "discurile montate (/mnt)",
+        "lab_media": "mediile externe",
+        "lab_srv": "/srv",
+        "dev_input": "tastatura / mouse-ul / controller-ul (dispozitive de intrare)",
+        "dev_uinput": "injectare de input (uinput)",
+        "dev_hidraw": "dispozitive HID brute",
+        "dev_video": "camera video",
+        "dev_snd": "dispozitivele audio (microfon)",
+        "dev_mem": "memoria fizică / porturi hardware",
+        "dev_kcore": "memoria kernelului (/proc/kcore)",
+        "dev_disk": "discul direct (ocolește permisiunile fișierelor)",
+        "dev_tpm": "TPM (atestare Secure Boot)",
+        "dev_dri": "placa video (DRI)",
+        "dev_nvidia": "placa video NVIDIA",
+        "nl_0": "ROUTE (configurare rețea)",
+        "nl_4": "SOCK_DIAG (listează toate socket-urile de rețea)",
+        "nl_6": "XFRM (IPsec)",
+        "nl_9": "AUDIT — poate citi sau modifica auditul",
+        "nl_11": "CONNECTOR (evenimente procese)",
+        "nl_12": "NETFILTER — poate citi sau modifica firewall-ul",
+        "nl_15": "KOBJECT_UEVENT (evenimente dispozitive)",
+        "nl_16": "GENERIC",
+        "nl_other": "protocol {p}",
+        "act_deleted": "A șters",
+        "act_renamed": "A redenumit",
+        "act_mkdir": "A creat director",
+        "act_rmdir": "A șters director",
+        "act_hardlink": "A creat hard-link",
+        "act_symlink": "A creat symlink",
+        "act_mknod": "A creat nod de dispozitiv",
+        "act_truncate": "A trunchiat",
+        "act_chmod": "A schimbat permisiuni",
+        "act_chown": "A schimbat proprietarul",
+        "act_setxattr": "A schimbat atribute extinse",
+        "act_rmxattr": "A șters atribute extinse",
+        "act_utime": "A schimbat data fișierului",
+        "fd_nopath": "(prin descriptor, fără cale)",
+        "sm_test": "🧪 Test — ",
+        "sm_title_ok": "{pre}✅ EAC Monitor: nimic suspect",
+        "sm_title_alert": "{pre}⚠️ EAC Monitor: {n} probleme critice",
+        "sm_title_incomplete": "{pre}❓ EAC Monitor: monitorizare incompletă",
+        "sm_session": "Sesiune {span}",
+        "sm_ok_body": "{session} · 0 critice · {notable} de știut · {net}",
+        "sm_net_packets": "0 pachete de rețea",
+        "sm_net_sockets": "fără socket-uri de rețea",
+        "sm_more_alerts": "{n} probleme critice",
+        "sm_eac_updated": "binarul EAC s-a schimbat (update?)",
+        "sm_error_title": "❓ EAC Monitor: raportul nu a putut fi generat",
+        "sm_error_body": "Eroare internă la finalul sesiunii — detaliile sunt în raport",
+        "rep_error": "Eroare la generarea raportului:",
+    },
+}
+LANG = "en"
+
+
+def detect_language(value="auto"):
+    value = (value or "auto").strip().lower()
+    if value in MSG:
+        return value
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(var, "")
+        if v:
+            code = v.lower()[:2]
+            return code if code in MSG else "en"
+    return "en"
+
+
+def set_language(value):
+    global LANG
+    LANG = detect_language(value)
+    return LANG
+
+
+def t(msg_key, /, **kw):
+    s = MSG.get(LANG, {}).get(msg_key)
+    if s is None:
+        s = MSG["en"].get(msg_key, msg_key)
+    return s.format(**kw) if kw else s
+
+
+# ===================================================================== tables
+SYSCALLS_X64 = {
+    2: "open", 41: "socket", 42: "connect", 49: "bind", 50: "listen", 59: "execve",
+    76: "truncate", 82: "rename", 83: "mkdir", 84: "rmdir", 85: "creat", 86: "link",
+    87: "unlink", 88: "symlink", 90: "chmod", 92: "chown", 94: "lchown", 101: "ptrace",
+    132: "utime", 133: "mknod", 155: "pivot_root", 159: "adjtimex", 161: "chroot",
+    163: "acct", 164: "settimeofday", 165: "mount", 166: "umount2", 167: "swapon",
+    168: "swapoff", 169: "reboot", 170: "sethostname", 171: "setdomainname", 172: "iopl",
+    173: "ioperm", 175: "init_module", 176: "delete_module", 179: "quotactl",
+    188: "setxattr", 189: "lsetxattr", 197: "removexattr", 198: "lremovexattr",
+    227: "clock_settime", 235: "utimes", 246: "kexec_load", 248: "add_key",
+    249: "request_key", 250: "keyctl", 254: "inotify_add_watch", 257: "openat",
+    258: "mkdirat", 259: "mknodat", 260: "fchownat", 261: "futimesat", 263: "unlinkat",
+    264: "renameat", 265: "linkat", 266: "symlinkat", 268: "fchmodat", 272: "unshare",
+    280: "utimensat", 298: "perf_event_open", 300: "fanotify_init", 301: "fanotify_mark",
+    305: "clock_adjtime", 308: "setns", 310: "process_vm_readv", 311: "process_vm_writev",
+    313: "finit_module", 316: "renameat2", 319: "memfd_create", 320: "kexec_file_load",
+    321: "bpf", 322: "execveat", 323: "userfaultfd", 425: "io_uring_setup",
+    427: "io_uring_register", 428: "open_tree", 429: "move_mount", 430: "fsopen",
+    431: "fsconfig", 432: "fsmount", 434: "pidfd_open", 437: "openat2", 438: "pidfd_getfd",
+    440: "process_madvise", 442: "mount_setattr", 447: "memfd_secret", 452: "fchmodat2",
+    463: "setxattrat", 466: "removexattrat",
+}
+# syscalls added to the kernel after audit 3.1.2's table: referenced by number in the rules
+SYSCALLS_BY_NUMBER = {452, 463, 466}
+
+BPF_CMDS = {
+    0: "MAP_CREATE", 1: "MAP_LOOKUP_ELEM", 2: "MAP_UPDATE_ELEM", 3: "MAP_DELETE_ELEM",
+    4: "MAP_GET_NEXT_KEY", 5: "PROG_LOAD", 6: "OBJ_PIN", 7: "OBJ_GET", 8: "PROG_ATTACH",
+    9: "PROG_DETACH", 10: "PROG_TEST_RUN", 11: "PROG_GET_NEXT_ID", 12: "MAP_GET_NEXT_ID",
+    13: "PROG_GET_FD_BY_ID", 14: "MAP_GET_FD_BY_ID", 15: "OBJ_GET_INFO_BY_FD",
+    16: "PROG_QUERY", 17: "RAW_TRACEPOINT_OPEN", 18: "BTF_LOAD", 19: "BTF_GET_FD_BY_ID",
+    20: "TASK_FD_QUERY", 21: "MAP_LOOKUP_AND_DELETE_ELEM", 22: "MAP_FREEZE",
+    23: "BTF_GET_NEXT_ID", 24: "MAP_LOOKUP_BATCH", 25: "MAP_LOOKUP_AND_DELETE_BATCH",
+    26: "MAP_UPDATE_BATCH", 27: "MAP_DELETE_BATCH", 28: "LINK_CREATE", 29: "LINK_UPDATE",
+    30: "LINK_GET_FD_BY_ID", 31: "LINK_GET_NEXT_ID", 32: "ENABLE_STATS", 33: "ITER_CREATE",
+    34: "LINK_DETACH", 35: "PROG_BIND_MAP", 36: "TOKEN_CREATE",
+}
+PTRACE_REQS = {0: "TRACEME", 1: "PEEKTEXT", 2: "PEEKDATA", 3: "PEEKUSER", 4: "POKETEXT",
+               5: "POKEDATA", 6: "POKEUSER", 7: "CONT", 8: "KILL", 9: "SINGLESTEP",
+               12: "GETREGS", 13: "SETREGS", 16: "ATTACH", 17: "DETACH", 24: "SYSCALL",
+               0x4200: "SETOPTIONS", 0x4201: "GETEVENTMSG", 0x4202: "GETSIGINFO",
+               0x4204: "GETREGSET", 0x4205: "SETREGSET", 0x4206: "SEIZE", 0x4207: "INTERRUPT",
+               0x4208: "LISTEN"}
+NETLINK_LEVEL = {9: "critical", 12: "critical", 4: "notable", 11: "notable"}
+SOCK_TYPES = {1: "TCP", 2: "UDP", 3: "RAW", 5: "SEQPACKET"}
+
+OPEN_SC = {"open", "openat", "openat2", "creat"}
+MOD_ACTIONS = {
+    "unlink": "act_deleted", "unlinkat": "act_deleted", "rename": "act_renamed",
+    "renameat": "act_renamed", "renameat2": "act_renamed", "mkdir": "act_mkdir",
+    "mkdirat": "act_mkdir", "rmdir": "act_rmdir", "link": "act_hardlink", "linkat": "act_hardlink",
+    "symlink": "act_symlink", "symlinkat": "act_symlink", "mknod": "act_mknod",
+    "mknodat": "act_mknod", "truncate": "act_truncate", "chmod": "act_chmod",
+    "fchmodat": "act_chmod", "fchmodat2": "act_chmod", "chown": "act_chown",
+    "fchownat": "act_chown", "lchown": "act_chown", "setxattr": "act_setxattr",
+    "lsetxattr": "act_setxattr", "setxattrat": "act_setxattr", "removexattr": "act_rmxattr",
+    "lremovexattr": "act_rmxattr", "removexattrat": "act_rmxattr", "utime": "act_utime",
+    "utimes": "act_utime", "futimesat": "act_utime", "utimensat": "act_utime",
+}
+KERN_SC = {"init_module", "finit_module", "delete_module", "kexec_load", "kexec_file_load",
+           "mount", "umount2", "pivot_root", "chroot", "setns", "unshare", "move_mount",
+           "fsopen", "fsconfig", "fsmount", "open_tree", "mount_setattr", "settimeofday",
+           "clock_settime", "adjtimex", "clock_adjtime", "sethostname", "setdomainname",
+           "swapon", "swapoff", "reboot", "iopl", "ioperm", "acct", "quotactl"}
+
+# sensitive areas: (prefix, label key). Prefixes ending in "/" are directories.
+SENSITIVE = [
+    ("/etc/NetworkManager/system-connections/", "lab_wifi"),
+    ("/etc/ssh/", "lab_ssh_sys"),
+    ("/etc/wireguard/", "lab_wg"),
+    ("/etc/ssl/private/", "lab_tls"),
+    ("/etc/shadow", "lab_shadow"),
+    ("/etc/gshadow", "lab_gshadow"),
+    ("/etc/sudoers", "lab_sudoers"),
+    ("/etc/security/opasswd", "lab_opasswd"),
+    ("/etc/audit/", "lab_auditcfg"),
+    ("/var/log/audit/", "lab_auditlog"),
+    ("/var/lib/tailscale/", "lab_tailscale"),
+    ("/var/lib/docker/", "lab_docker"),
+    ("/var/lib/bluetooth/", "lab_bt"),
+    ("/var/spool/cron/", "lab_cron"),
+    ("/run/user/", "lab_runuser"),
+    ("/root/", "lab_root"),
+    ("/home/", "lab_home"),
+    ("/mnt/", "lab_mnt"),
+    ("/media/", "lab_media"),
+    ("/srv/", "lab_srv"),
+]
+SENS_DIRS = ["/home", "/root", "/mnt", "/media", "/srv", "/run/user", "/etc/ssh",
+             "/etc/NetworkManager/system-connections", "/etc/wireguard", "/var/lib/tailscale",
+             "/var/lib/docker", "/etc/ssl/private", "/var/lib/bluetooth", "/var/spool/cron",
+             "/etc/sudoers.d", "/etc/audit", "/var/log/audit"]
+SENS_FILES = ["/etc/shadow", "/etc/shadow-", "/etc/gshadow", "/etc/gshadow-", "/etc/sudoers",
+              "/etc/security/opasswd"]
+
+DEVICES = [
+    (r"^/dev/input/", "critical", "dev_input"),
+    (r"^/dev/uinput$", "critical", "dev_uinput"),
+    (r"^/dev/hidraw", "critical", "dev_hidraw"),
+    (r"^/dev/video", "critical", "dev_video"),
+    (r"^/dev/snd/", "critical", "dev_snd"),
+    (r"^/dev/(mem|kmem|port)$", "critical", "dev_mem"),
+    (r"^/proc/kcore$", "critical", "dev_kcore"),
+    (r"^/dev/(nvme|sd[a-z]|hd[a-z]|vd[a-z]|mmcblk|dm-|loop|mapper/|md)", "critical", "dev_disk"),
+    (r"^/dev/tpm", "info", "dev_tpm"),
+    (r"^/dev/dri/", "info", "dev_dri"),
+    (r"^/dev/nvidia", "info", "dev_nvidia"),
+]
+BENIGN_DEV = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty",
+              "/dev/ptmx"}
+OWN_PREFIXES = ("/var/lib/easyanticheat_eos/", "/var/log/easyanticheat_eos/",
+                "/tmp/easyanticheat", "/var/tmp/easyanticheat", "/run/easyanticheat",
+                "/dev/shm/easyanticheat")
+# /proc/<pid>/<x> entries that expose private data (memory, environment, open files)
+PROC_SECRET = {"mem", "environ", "pagemap", "map_files", "fd", "root", "cwd", "stack",
+               "syscall", "auxv", "fdinfo"}
+PKG_EXE_RE = re.compile(r"/(dpkg[\w-]*|apt|apt-get|aptitude|unattended-upgrade|packagekitd|aptd|"
+                        r"update-alternatives|ldconfig(\.real)?|rpm|dnf[\w-]*|yum|pacman|zypper|"
+                        r"rpm-ostree|flatpak)$")
+SYSCTLS = ["kernel.kexec_load_disabled", "kernel.modules_disabled", "kernel.yama.ptrace_scope",
+           "kernel.kptr_restrict", "kernel.dmesg_restrict", "kernel.unprivileged_bpf_disabled",
+           "kernel.perf_event_paranoid", "kernel.randomize_va_space", "kernel.sysrq",
+           "kernel.core_pattern", "net.ipv4.ip_forward", "net.core.bpf_jit_harden",
+           "fs.protected_symlinks", "fs.protected_hardlinks"]
+REAL_FS = {"ext2", "ext3", "ext4", "btrfs", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs",
+           "cifs", "smb3", "nfs", "nfs4", "zfs", "iso9660", "fuseblk"}
+MAX_LINES = 4000
+
+
+# ===================================================================== helpers
+def to_int(v, base=10):
+    try:
+        return int(str(v), base)
+    except (TypeError, ValueError):
+        return None
+
+
+def hexint(v):
+    return to_int(v, 16)
+
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def clean(s, limit=400):
+    """Neutralise control characters so crafted file names cannot forge report lines."""
+    s = _CTRL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", str(s))
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def sh(cmd, timeout=15, inp=None):
+    try:
+        p = subprocess.run(cmd, input=inp, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: command not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"{cmd[0]}: timed out"
+    except Exception as e:  # noqa: BLE001
+        return 1, "", str(e)
+
+
+def fmt_ts(ts, fmt="%Y-%m-%d %H:%M:%S"):
+    return time.strftime(fmt, time.localtime(ts))
+
+
+def fmt_dur(s):
+    s = int(max(0, s))
+    h, r = divmod(s, 3600)
+    m, s = divmod(r, 60)
+    return f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
+
+
+def times(n):
+    return f"  ×{n}" if n > 1 else ""
+
+
+def write_json(path, obj, mode=0o600):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def read_text(path, limit=4096):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit).strip()
+    except OSError:
+        return None
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def require_root():
+    if os.geteuid() != 0:
+        print(t("need_root", args=" ".join(sys.argv[1:])))
+        sys.exit(1)
+
+
+# ===================================================================== config
+def load_conf():
+    conf = dict(DEFAULT_CONF)
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return conf
+
+
+def save_conf_value(key, value):
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    out, done = [], False
+    for line in lines:
+        if not line.lstrip().startswith("#") and line.split("=", 1)[0].strip() == key:
+            out.append(f'{key}="{value}"')
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f'{key}="{value}"')
+    with open(CONF_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def is_yes(v):
+    return str(v).strip().lower() in ("yes", "da", "1", "true", "on")
+
+
+def user_info(conf):
+    try:
+        pw = pwd.getpwnam(conf.get("USER", ""))
+        return pw.pw_name, pw.pw_dir, pw.pw_uid, pw.pw_gid
+    except KeyError:
+        return None, None, 0, 0
+
+
+def make_game_re(conf):
+    pats = [r"EpicGames", r"Epic Games", r"/Games/Epic", r"Fortnite", r"/\.wine", r"proton",
+            r"/umu", r"compatdata", r"steamapps"]
+    pats += [re.escape(x) for x in conf.get("EXTRA_GAME_PATHS", "").split(":") if x.strip()]
+    return re.compile("|".join(pats), re.I)
+
+
+def ensure_dirs(conf):
+    _, _, _, gid = user_info(conf)
+    for d, mode in ((STATE_DIR, 0o755), (SESSION_DIR, 0o700), (REPORT_DIR, 0o2770),
+                    (RUN_DIR, 0o755)):
+        os.makedirs(d, exist_ok=True)
+        try:
+            if d == REPORT_DIR and os.geteuid() == 0:
+                os.chown(d, 0, gid)
+            os.chmod(d, mode)
+        except OSError:
+            pass
+
+
+# ===================================================================== EAC / systemd
+def unit_prop(unit, prop):
+    rc, out, _ = sh(["systemctl", "show", "-p", prop, "--value", unit])
+    return out.strip() if rc == 0 else ""
+
+
+def eac_active(conf):
+    rc, out, _ = sh(["systemctl", "is-active", conf["EAC_UNIT"]])
+    return out.strip() in ("active", "activating", "reloading", "deactivating")
+
+
+def eac_start_time(conf):
+    us = to_int(unit_prop(conf["EAC_UNIT"], "ExecMainStartTimestampMonotonic"))
+    if us:
+        return time.time() - (time.clock_gettime(time.CLOCK_MONOTONIC) - us / 1e6)
+    return None
+
+
+def eac_cgroup(conf):
+    cg = unit_prop(conf["EAC_UNIT"], "ControlGroup")
+    return cg or "/system.slice/" + conf["EAC_UNIT"]
+
+
+def eac_unit_files(conf):
+    files = []
+    sock = conf["EAC_UNIT"].rsplit(".", 1)[0] + ".socket"
+    for unit in (conf["EAC_UNIT"], sock):
+        p = unit_prop(unit, "FragmentPath")
+        if p and os.path.exists(p):
+            files.append(p)
+    return files
+
+
+# ===================================================================== audit rules
+def persist_files(home):
+    files = ["/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/crontab", "/etc/sudoers",
+             "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/profile",
+             "/etc/bash.bashrc", "/etc/environment", "/etc/modules", "/etc/hosts", "/etc/fstab",
+             "/etc/default/grub", "/root/.bashrc", "/root/.profile"]
+    if home:
+        files += [f"{home}/.bashrc", f"{home}/.profile", f"{home}/.bash_profile"]
+    return files
+
+
+def persist_dirs(home):
+    dirs = ["/etc/ld.so.conf.d", "/etc/systemd/system", "/etc/systemd/user",
+            "/usr/lib/systemd/system", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily",
+            "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron", "/etc/sudoers.d",
+            "/etc/pam.d", "/etc/profile.d", "/etc/modprobe.d", "/etc/modules-load.d",
+            "/etc/udev/rules.d", "/etc/xdg/autostart", "/etc/apt/sources.list.d",
+            "/etc/apt/apt.conf.d", "/etc/yum.repos.d", "/etc/pacman.d", "/etc/zypp/repos.d",
+            "/etc/default/grub.d", "/root/.ssh", "/usr/local/bin", "/usr/local/sbin",
+            "/etc/audit"]
+    if home:
+        dirs += [f"{home}/.ssh", f"{home}/.config/autostart", f"{home}/.config/systemd"]
+    return dirs
+
+
+def gen_rules(conf):
+    exe = conf["EAC_BIN"]
+    _, home, _, _ = user_info(conf)
+    E = f"-F exe={exe}"
+    b64 = "-a always,exit -F arch=b64"
+    L = []
+    a = L.append
+    a(f"## EAC Monitor {VERSION} — generated automatically, do not edit by hand.")
+    a("## Regenerate with: sudo eac-monitor gen-rules --install")
+    a("-c")
+    a("-b 65536")
+    a("--backlog_wait_time 0")
+    a("-r 0")
+    a("")
+    a("## 1. Any 32-bit system call made by EAC (classic way to bypass auditing)")
+    a(f"-a always,exit -F arch=b32 -S all {E} -k eacm_b32")
+    a("## 2. Program execution")
+    a(f"{b64} -S execve,execveat {E} -k eacm_exec")
+    a("## 3. Opens inside sensitive areas (any mode, including reads)")
+    for d in SENS_DIRS:
+        if os.path.isdir(d) and not os.path.islink(d):
+            a(f"{b64} -S open,openat,openat2,creat {E} -F dir={d} -k eacm_sens")
+    for f in SENS_FILES:
+        if os.path.exists(f):
+            a(f"{b64} -S open,openat,openat2,creat {E} -F path={f} -k eacm_sens")
+    a("## 4. Writes / creations / truncations anywhere")
+    a(f"{b64} -S openat {E} -F a2&0x243 -k eacm_write")
+    a(f"{b64} -S open {E} -F a1&0x243 -k eacm_write")
+    a(f"{b64} -S creat,openat2 {E} -k eacm_write")
+    a("## 5. Deletes, renames, links, permissions, attributes, timestamps")
+    a(f"{b64} -S unlink,unlinkat,rename,renameat,renameat2,mkdir,mkdirat,rmdir,link,linkat,"
+      f"symlink,symlinkat,mknod,mknodat,truncate {E} -k eacm_mod")
+    a(f"{b64} -S chmod,fchmodat,chown,fchownat,lchown,setxattr,lsetxattr,removexattr,"
+      f"lremovexattr,utime,utimes,futimesat,utimensat {E} -k eacm_mod")
+    a("## 5b. Newer syscalls, by number (fchmodat2, setxattrat, removexattrat)")
+    a(f"{b64} " + " ".join(f"-S {n}" for n in sorted(SYSCALLS_BY_NUMBER)) + f" {E} -k eacm_mod")
+    a("## 6. Network")
+    for fam in (2, 10, 17):
+        a(f"{b64} -S socket {E} -F a0={fam} -k eacm_sock")
+    a(f"{b64} -S socket {E} -F a0=16 -k eacm_netlink")
+    a(f"{b64} -S connect,bind,listen {E} -k eacm_net")
+    a("## 7. Memory and handles of other processes")
+    a(f"{b64} -S ptrace,process_vm_readv,process_vm_writev,process_madvise,pidfd_open,"
+      f"pidfd_getfd {E} -k eacm_mem")
+    a("## 8. io_uring (its operations can bypass auditing)")
+    a(f"{b64} -S io_uring_setup,io_uring_register {E} -k eacm_iouring")
+    a("## 9. Kernel, mounts, namespaces, clock, system")
+    a(f"{b64} -S init_module,finit_module,delete_module,kexec_load,kexec_file_load {E} "
+      f"-k eacm_kern")
+    a(f"{b64} -S mount,umount2,pivot_root,chroot,setns,unshare,move_mount,fsopen,fsconfig,"
+      f"fsmount,open_tree,mount_setattr {E} -k eacm_kern")
+    a(f"{b64} -S settimeofday,clock_settime,adjtimex,clock_adjtime,sethostname,setdomainname,"
+      f"swapon,swapoff,reboot,iopl,ioperm,acct,quotactl {E} -k eacm_kern")
+    a("## 10. File-less execution, file watching, profiling, kernel keys")
+    a(f"{b64} -S memfd_create,memfd_secret,userfaultfd {E} -k eacm_misc")
+    a(f"{b64} -S fanotify_init,fanotify_mark,perf_event_open,add_key,request_key,keyctl,"
+      f"inotify_add_watch {E} -k eacm_misc")
+    a("## 11. eBPF")
+    a(f"{b64} -S bpf {E} -k eacm_bpf")
+    a("## 12. Programs started by root without a login session (EAC's process tree)")
+    a(f"{b64} -S execve,execveat -F auid=4294967295 -F uid=0 -k eacm_rootexec")
+    a("## 13. The EAC binary and service, and the monitor itself")
+    if os.path.isdir(os.path.dirname(exe)):
+        a(f"-w {exe} -p wa -k eacm_eacbin")
+    for p in eac_unit_files(conf):
+        a(f"-w {p} -p wa -k eacm_eacbin")
+    a(f"-w {SELF_PATH} -p wa -k eacm_self")
+    a(f"-w {CONF_FILE} -p wa -k eacm_self")
+    a("## 14. Persistence and critical configuration (any process)")
+    seen = set()
+    for p in persist_files(home):
+        if p not in seen and os.path.isdir(os.path.dirname(p)):
+            a(f"-w {p} -p wa -k eacm_persist")
+            seen.add(p)
+    for d in persist_dirs(home):
+        if d not in seen and os.path.isdir(d) and not os.path.islink(d):
+            a(f"-w {d} -p wa -k eacm_persist")
+            seen.add(d)
+    a("## 15. Deleting / renaming / truncating the audit logs")
+    if os.path.isdir("/var/log/audit"):
+        a(f"{b64} -S unlink,unlinkat,rename,renameat,renameat2,truncate -F dir=/var/log/audit "
+          f"-k eacm_auditlog")
+    return "\n".join(L) + "\n"
+
+
+def expected_rule_count():
+    try:
+        with open(RULES_FILE, encoding="utf-8") as f:
+            return sum(1 for line in f if line.startswith(("-a ", "-w ")))
+    except OSError:
+        return 0
+
+
+def audit_health():
+    h = {"ok": False, "enabled": None, "lost": None, "auditd_pid": None, "rules": None,
+         "rules_hash": None, "backlog_limit": None}
+    rc, out, _ = sh(["auditctl", "-s"])
+    if rc == 0:
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                k, v = parts[0], parts[1]
+                if k == "enabled":
+                    h["enabled"] = to_int(v)
+                elif k == "lost":
+                    h["lost"] = to_int(v)
+                elif k == "pid":
+                    h["auditd_pid"] = to_int(v)
+                elif k == "backlog_limit":
+                    h["backlog_limit"] = to_int(v)
+        h["ok"] = h["enabled"] is not None
+    rc, out, _ = sh(["auditctl", "-l"])
+    if rc == 0:
+        lines = sorted(x for x in out.splitlines() if "eacm_" in x)
+        h["rules"] = len(lines)
+        h["rules_hash"] = hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+    return h
+
+
+def install_rules(conf):
+    tmp = RULES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(gen_rules(conf))
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, RULES_FILE)
+    rc, out, err = sh(["augenrules", "--load"], timeout=90)
+    h = audit_health()
+    exp = expected_rule_count()
+    if h.get("enabled") == 2:
+        return False, t("rules_locked")
+    loaded = h.get("rules") or 0
+    if loaded < exp:
+        msg = (err or out).strip().splitlines()
+        return False, t("rules_partial", loaded=loaded, expected=exp, msg=" | ".join(msg[-3:]))
+    return True, t("rules_ok", loaded=loaded, expected=exp)
+
+
+def sens_mounts():
+    """Mounts inside sensitive areas. Directory rules only cover mounts that existed when they
+    were loaded, so mounts that appear after boot (e.g. /run/user/1000 at login, USB sticks in
+    /media) require reloading the rules."""
+    res = set()
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                mp = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+                if any(mp == d or mp.startswith(d + "/") for d in SENS_DIRS):
+                    res.add(mp)
+    except OSError:
+        pass
+    return sorted(res)
+
+
+def refresh_rules(conf, notes):
+    """Run before every session: follow the EAC binary path, reload the rules after a reboot or
+    when new mounts appeared, then lock auditing if requested. Returns True if auditing was
+    reconfigured (reload or lock)."""
+    reason = None
+    moved_to = None
+    m = re.search(r"path=(\S+)", unit_prop(conf["EAC_UNIT"], "ExecStart"))
+    if m and m.group(1) != conf["EAC_BIN"]:
+        moved_to = m.group(1)
+        save_conf_value("EAC_BIN", moved_to)
+        conf["EAC_BIN"] = moved_to
+        reason = t("reload_moved", path=moved_to)
+    state_path = os.path.join(STATE_DIR, "rules-state.json")
+    old = read_json(state_path) or {}
+    cur = {"boot": read_text("/proc/sys/kernel/random/boot_id"), "mounts": sens_mounts(),
+           "exe": conf["EAC_BIN"], "version": VERSION}
+    h = audit_health()
+    if not reason and old != cur:
+        reason = t("reload_mounts") if old.get("boot") == cur["boot"] else t("reload_boot")
+    if not reason and (h.get("rules") or 0) < expected_rule_count():
+        reason = t("reload_missing")
+    changed = False
+    if reason:
+        if h.get("enabled") == 2:
+            new = sorted(set(cur["mounts"]) - set(old.get("mounts") or []))
+            if new:
+                notes.append(t("note_locked_mounts", mounts=", ".join(new)))
+        else:
+            ok, msg = install_rules(conf)
+            changed = True
+            if ok:
+                write_json(state_path, cur)
+            else:
+                notes.append(t("note_reload_problem", reason=reason, msg=msg))
+            if moved_to:
+                notes.append(t("note_moved", path=moved_to, msg=msg))
+    if is_yes(conf.get("LOCK_AUDIT", "no")) and audit_health().get("enabled") != 2:
+        rc, out, err = sh(["auditctl", "-e", "2"])
+        changed = True
+        if rc != 0:
+            notes.append(t("note_lock_failed", err=(err or out).strip()[:150]))
+    return changed
+
+
+# ===================================================================== integrity
+def file_sig(p):
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"err:{e.errno}"
+    meta = f"{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}"
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return "link:" + os.readlink(p)
+        except OSError:
+            return "link:?"
+    if stat.S_ISREG(st.st_mode):
+        if st.st_size <= 4 * 1024 * 1024:
+            try:
+                return f"sha256:{sha256_file(p)}:{meta}"
+            except OSError as e:
+                return f"err:{e.errno}"
+        return f"big:{st.st_size}:{st.st_mtime_ns}:{meta}"
+    if stat.S_ISDIR(st.st_mode):
+        return f"dir:{meta}"
+    return f"special:{st.st_mode:o}:{meta}"
+
+
+def listening_root():
+    rc, out, _ = sh(["ss", "-tulnepH"])
+    res = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or "uid:" in line:   # ss prints uid only when it is not 0
+            continue
+        procs = ",".join(sorted(set(re.findall(r'\("([^"]+)"', line))))
+        res.add(f"{parts[0]} {parts[4]} {procs}".strip())
+    return sorted(res)
+
+
+def nft_digest():
+    rc, out, _ = sh(["nft", "-s", "list", "ruleset"])
+    if rc != 0:
+        return None
+    kept, tables, skip, depth = [], [], False, 0
+    for line in out.splitlines():
+        s = line.strip()
+        if not skip and s.startswith("table "):
+            name = s[len("table "):].rstrip(" {")
+            if name == f"inet {NFT_TABLE}":
+                skip, depth = True, 0
+            else:
+                tables.append(name)
+        if skip:
+            depth += line.count("{") - line.count("}")
+            if depth <= 0 and "}" in line:
+                skip = False
+            continue
+        kept.append(line)
+    return {"tables": sorted(tables),
+            "hash": hashlib.sha256("\n".join(kept).encode()).hexdigest()[:16]}
+
+
+def real_mounts():
+    res = set()
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if "-" not in parts:
+                    continue
+                sep = parts.index("-")
+                if len(parts) > sep + 2 and parts[sep + 1] in REAL_FS:
+                    res.add(f"{parts[4]} {parts[sep + 1]} {parts[sep + 2]}")
+    except OSError:
+        pass
+    return sorted(res)
+
+
+def loaded_modules():
+    try:
+        with open("/proc/modules", encoding="utf-8") as f:
+            return sorted(line.split()[0] for line in f if line.strip())
+    except OSError:
+        return None
+
+
+def integrity_snapshot(conf):
+    _, home, _, _ = user_info(conf)
+    files = {}
+    for p in persist_files(home):
+        files[p] = file_sig(p)
+    for d in persist_dirs(home):
+        files[d] = file_sig(d)
+        if not os.path.isdir(d) or os.path.islink(d):
+            continue
+        n = 0
+        for root, dirs, fnames in os.walk(d):
+            dirs.sort()
+            for name in sorted(dirs) + sorted(fnames):
+                p = os.path.join(root, name)
+                files[p] = file_sig(p)
+                n += 1
+            if n > 6000:
+                files[d + "/…"] = "truncated"
+                break
+    pins = []
+    for root, dirs, fnames in os.walk("/sys/fs/bpf"):
+        for n in dirs + fnames:
+            pins.append(os.path.join(root, n))
+    h = audit_health()
+    state = {"modules": loaded_modules(), "bpf_pins": sorted(pins),
+             "sysctl": {k: read_text("/proc/sys/" + k.replace(".", "/")) for k in SYSCTLS},
+             "lockdown": read_text("/sys/kernel/security/lockdown"),
+             "listen_root": listening_root(), "nft": nft_digest(), "mounts": real_mounts(),
+             "audit_rules": h.get("rules"), "audit_rules_hash": h.get("rules_hash")}
+    return {"t": time.time(), "files": files, "state": state}
+
+
+def _exists(sig):
+    return sig not in (None, "absent")
+
+
+def integrity_diff(pre, post, ignore_modules=()):
+    """Returns (file changes, [(level, text)] state changes)."""
+    changes = []
+    pf, qf = (pre or {}).get("files", {}), (post or {}).get("files", {})
+    for p in sorted(set(pf) | set(qf)):
+        a, b = pf.get(p, "absent"), qf.get(p, "absent")
+        if a == b or (not _exists(a) and not _exists(b)):
+            continue
+        if not _exists(a):
+            kind = "kind_created"
+        elif not _exists(b):
+            kind = "kind_deleted"
+        else:
+            kind = "kind_modified"
+            pa, pb = str(a).split(":"), str(b).split(":")
+            if pa[0] == pb[0] == "sha256" and pa[1] == pb[1]:
+                kind = "kind_perm"
+        changes.append({"path": p, "kind": kind})
+    st = []
+    ps, qs = (pre or {}).get("state", {}), (post or {}).get("state", {})
+
+    def listdiff(key, new_key, gone_key, level, ignore=()):
+        A, B = set(ps.get(key) or []), set(qs.get(key) or [])
+        for x in sorted(B - A - set(ignore)):
+            st.append((level, t(new_key, x=x)))
+        for x in sorted(A - B - set(ignore)):
+            st.append((level, t(gone_key, x=x)))
+
+    listdiff("modules", "s_module_new", "s_module_gone", "critical", ignore_modules)
+    listdiff("bpf_pins", "s_pin_new", "s_pin_gone", "critical")
+    listdiff("listen_root", "s_port_new", "s_port_gone", "critical")
+    listdiff("mounts", "s_mount_new", "s_mount_gone", "info")
+    sa, sb = ps.get("sysctl") or {}, qs.get("sysctl") or {}
+    for k in sorted(set(sa) | set(sb)):
+        if sa.get(k) != sb.get(k):
+            st.append(("critical", t("s_sysctl", k=k, a=sa.get(k), b=sb.get(k))))
+    if ps.get("lockdown") != qs.get("lockdown"):
+        st.append(("critical", t("s_lockdown", a=ps.get("lockdown"), b=qs.get("lockdown"))))
+    na, nb = ps.get("nft") or {}, qs.get("nft") or {}
+    if na and nb:
+        ta, tb = set(na.get("tables", [])), set(nb.get("tables", []))
+        for x in sorted(tb - ta):
+            st.append(("info", t("s_nft_table_new", x=x)))
+        for x in sorted(ta - tb):
+            st.append(("info", t("s_nft_table_gone", x=x)))
+        if na.get("hash") != nb.get("hash") and ta == tb:
+            st.append(("info", t("s_nft_changed")))
+    if ps.get("audit_rules_hash") and ps.get("audit_rules_hash") != qs.get("audit_rules_hash"):
+        st.append(("critical", t("s_audit_rules", a=ps.get("audit_rules"),
+                                 b=qs.get("audit_rules"))))
+    return changes, st
+
+
+def monitor_modules(before, after):
+    """Kernel modules that appeared while the monitor set up its own nftables filter."""
+    return sorted((set(after or []) - set(before or [])) & NFT_MODULES)
+
+
+# ===================================================================== network (nftables)
+def nft_ruleset(rel):
+    level = len(rel.split("/"))
+    return f"""table inet {NFT_TABLE} {{
+    counter eac_out {{ }}
+    counter eac_in {{ }}
+    chain out {{
+        type filter hook output priority -150; policy accept;
+        socket cgroupv2 level {level} "{rel}" counter name "eac_out" limit rate 20/second log prefix "EACM-NET-OUT " level info
+    }}
+    chain inp {{
+        type filter hook input priority -150; policy accept;
+        socket cgroupv2 level {level} "{rel}" counter name "eac_in" limit rate 20/second log prefix "EACM-NET-IN " level info
+    }}
+}}
+"""
+
+
+def nft_setup(cgroup_rel):
+    if not shutil.which("nft"):
+        return False, "nft not installed"
+    rel = (cgroup_rel or "").strip("/")
+    if not rel:
+        return False, "EAC control group not found"
+    sh(["nft", "delete", "table", "inet", NFT_TABLE])
+    rc, out, err = sh(["nft", "-f", "-"], inp=nft_ruleset(rel))
+    if rc != 0:
+        first = ((err or out).strip().splitlines() or [f"exit code {rc}"])[0]
+        return False, re.sub(r"^/dev/stdin:[\d:-]+\s*", "", first)[:200]
+    return True, rel
+
+
+def nft_collect():
+    res = {"out_packets": None, "out_bytes": None, "in_packets": None, "in_bytes": None}
+    rc, out, _ = sh(["nft", "-j", "list", "counters", "table", "inet", NFT_TABLE])
+    if rc == 0:
+        try:
+            for item in json.loads(out).get("nftables", []):
+                c = item.get("counter")
+                if not c:
+                    continue
+                side = "out" if c.get("name") == "eac_out" else "in"
+                res[f"{side}_packets"] = c.get("packets")
+                res[f"{side}_bytes"] = c.get("bytes")
+        except ValueError:
+            pass
+    sh(["nft", "delete", "table", "inet", NFT_TABLE])
+    return res
+
+
+def parse_net_log(text):
+    res = Counter()
+    for line in text.splitlines():
+        if "EACM-NET" not in line:
+            continue
+        d = t("pkt_sent") if "EACM-NET-OUT" in line else t("pkt_recv")
+        f = dict(re.findall(r"\b(SRC|DST|PROTO|SPT|DPT)=(\S+)", line))
+        res[f"{d} {f.get('PROTO', '?')} {f.get('SRC', '?')}:{f.get('SPT', '')} → "
+            f"{f.get('DST', '?')}:{f.get('DPT', '')}"] += 1
+    return [f"{k}{times(n)}" for k, n in res.most_common()]
+
+
+# ===================================================================== /proc
+def proc_info(pid):
+    info = {"comm": "", "exe": "", "cmd": "", "ppid": None}
+    try:
+        info["comm"] = clean(read_text(f"/proc/{pid}/comm") or "", 64)
+        info["exe"] = clean(os.readlink(f"/proc/{pid}/exe"))
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read(500).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            info["cmd"] = clean(raw)
+    except OSError:
+        pass
+    st = read_text(f"/proc/{pid}/stat", 1024)
+    if st and ")" in st:
+        rest = st.rsplit(")", 1)[1].split()
+        if len(rest) > 1:
+            info["ppid"] = to_int(rest[1])
+    return info
+
+
+def read_status(pid):
+    res = {}
+    txt = read_text(f"/proc/{pid}/status", 8192) or ""
+    for line in txt.splitlines():
+        k, _, v = line.partition(":")
+        if k in ("VmRSS", "Threads", "CapEff", "NoNewPrivs", "Seccomp"):
+            res[k] = v.strip()
+    return res
+
+
+def hexaddr(s):
+    try:
+        ip, port = s.split(":")
+        port = int(port, 16)
+        b = bytes.fromhex(ip)
+        if len(b) == 4:
+            return f"{'.'.join(str(x) for x in b[::-1])}:{port}"
+        words = b"".join(b[i:i + 4][::-1] for i in range(0, 16, 4))
+        return f"[{ipaddress.IPv6Address(words)}]:{port}"
+    except (ValueError, ipaddress.AddressValueError):
+        return s
+
+
+def inet_table(pid):
+    res = {}
+    for proto in ("tcp", "tcp6", "udp", "udp6", "raw", "raw6"):
+        try:
+            with open(f"/proc/{pid}/net/{proto}", encoding="utf-8") as f:
+                next(f, None)
+                for line in f:
+                    p = line.split()
+                    if len(p) >= 10:
+                        res[p[9]] = (proto, hexaddr(p[1]), hexaddr(p[2]))
+        except OSError:
+            continue
+    return res
+
+
+def norm_fd(target):
+    if target.startswith("pipe:"):
+        return "pipe"
+    if target.startswith("socket:"):
+        return "socket"
+    return clean(target)
+
+
+# ===================================================================== sampling
+class Sampler:
+    def __init__(self, conf, cgroup_rel, game_re, baseline, t0):
+        self.conf = conf
+        self.cg = (CGROUP_ROOT + cgroup_rel) if cgroup_rel else None
+        self.game_re = game_re
+        self.base = baseline or {}
+        self.t0 = t0
+        self.pidmap = {}
+        self.eac_procs = {}
+        self.fd = Counter()
+        self.fd_denied = 0
+        self.samples = 0
+        self.eac_samples = 0
+        self.anomalies = []
+        self.health_checks = 0
+        self.game_net = Counter()
+        self.eac_inet = Counter()
+        self.bpf_snaps = []
+        self.bpf_done = set()
+        self.bpf_enabled = is_yes(conf.get("BPF_SNAPSHOT", "yes")) and bool(shutil.which("bpftool"))
+        self.max_rss = 0
+        self.max_threads = 0
+        self.status = {}
+        self.last_health = 0.0
+        self.last_net = 0.0
+        self.errors = []
+
+    def anomaly(self, msg):
+        if not any(m == msg for _, m in self.anomalies):
+            self.anomalies.append((time.time(), msg))
+
+    def note_error(self, where, e):
+        msg = f"{where}: {e}"
+        if msg not in self.errors and len(self.errors) < 20:
+            self.errors.append(msg)
+
+    def fast(self):
+        """Every second: remember every new process so that short-lived targets of ptrace,
+        process_vm_* or pidfd can still be named in the report."""
+        try:
+            self.scan_all()
+        except Exception as e:  # noqa: BLE001
+            self.note_error("scan_all", e)
+
+    def tick(self):
+        now = time.time()
+        self.samples += 1
+        try:
+            self.scan_eac()
+        except Exception as e:  # noqa: BLE001
+            self.note_error("scan_eac", e)
+        if now - self.last_health >= 30:
+            self.last_health = now
+            try:
+                self.check_health()
+            except Exception as e:  # noqa: BLE001
+                self.note_error("check_health", e)
+        if now - self.last_net >= 15:
+            self.last_net = now
+            try:
+                self.scan_game_net()
+            except Exception as e:  # noqa: BLE001
+                self.note_error("scan_game_net", e)
+        if self.bpf_enabled:
+            for thr in (15, 120):
+                if thr not in self.bpf_done and now - self.t0 >= thr and self.eac_samples:
+                    self.bpf_done.add(thr)
+                    self.bpf_snaps.append(bpftool_snapshot(str(thr) + " s"))
+
+    def scan_all(self):
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                pid = int(d)
+                if pid not in self.pidmap:
+                    info = proc_info(pid)
+                    if info["comm"]:
+                        self.pidmap[pid] = info
+
+    def scan_eac(self):
+        if not self.cg:
+            return
+        try:
+            with open(self.cg + "/cgroup.procs", encoding="utf-8") as f:
+                pids = [int(x) for x in f.read().split()]
+        except (OSError, ValueError):
+            return
+        if not pids:
+            return
+        self.eac_samples += 1
+        inet = None
+        for pid in pids:
+            if pid not in self.eac_procs:
+                info = proc_info(pid)
+                info["first"] = time.time()
+                self.eac_procs[pid] = info
+                self.pidmap.setdefault(pid, info)
+            try:
+                fds = os.listdir(f"/proc/{pid}/fd")
+            except PermissionError:
+                self.fd_denied += 1
+                continue
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if target.startswith("socket:["):
+                    if inet is None:
+                        inet = inet_table(pid)
+                    ino = target[8:-1]
+                    if ino in inet:
+                        self.eac_inet[inet[ino]] += 1
+                self.fd[norm_fd(target)] += 1
+            st = read_status(pid)
+            if st:
+                self.status = st
+                rss = to_int((st.get("VmRSS") or "0").split()[0]) or 0
+                self.max_rss = max(self.max_rss, rss)
+                self.max_threads = max(self.max_threads, to_int(st.get("Threads")) or 0)
+
+    def check_health(self):
+        h = audit_health()
+        self.health_checks += 1
+        b = self.base
+        if not h["ok"]:
+            self.anomaly(t("a_auditctl_fail"))
+            return
+        if h["enabled"] == 0:
+            self.anomaly(t("a_disabled"))
+        if b.get("auditd_pid") and h["auditd_pid"] != b.get("auditd_pid"):
+            self.anomaly(t("a_auditd_pid", old=b.get("auditd_pid"), new=h["auditd_pid"]))
+        if b.get("rules_hash") and h["rules_hash"] != b.get("rules_hash"):
+            self.anomaly(t("a_rules_changed", old=b.get("rules"), new=h["rules"]))
+
+    def scan_game_net(self):
+        rc, out, _ = sh(["ss", "-tunpH"])
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 6:
+                continue
+            peer = parts[5]
+            if peer.startswith(("*", "0.0.0.0", "[::]")):
+                continue
+            for comm, pid in re.findall(r'\("([^"]+)",pid=(\d+)', line):
+                info = self.pidmap.get(int(pid)) or {}
+                hay = " ".join([comm, info.get("exe", ""), info.get("cmd", "")])
+                if self.game_re.search(hay):
+                    self.game_net[(clean(comm, 32), peer)] += 1
+                    break
+
+
+def bpftool_snapshot(label):
+    snap = {"t": time.time(), "label": label, "progs": None, "links": None, "err": None}
+    rc, out, err = sh(["bpftool", "-j", "prog", "show"], timeout=20)
+    if rc == 0:
+        try:
+            snap["progs"] = json.loads(out)
+        except ValueError:
+            snap["err"] = "invalid JSON from bpftool"
+    else:
+        snap["err"] = (err or out).strip()[:200]
+    rc, out, _ = sh(["bpftool", "-j", "link", "show"], timeout=20)
+    if rc == 0:
+        try:
+            snap["links"] = json.loads(out)
+        except ValueError:
+            pass
+    return snap
+
+
+# ===================================================================== audit log parser
+REC_RE = re.compile(r"^type=(\S+) msg=audit\((\d+)\.(\d+):(\d+)\):\s?(.*)$")
+FIELD_RE = re.compile(r'([\w\-]+)=("[^"]*"|\S+)')
+HEX_RE = re.compile(r"^(?:[0-9A-Fa-f]{2})+$")
+HEX_FIELDS = {"name", "proctitle", "cwd", "exe", "comm", "key", "path", "data", "cmd"}
+STRING_FIELDS = HEX_FIELDS
+
+
+def decode_field(rtype, k, v):
+    string_field = k in STRING_FIELDS or (rtype == "EXECVE" and re.match(r"^a\d+$", k))
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return clean(v[1:-1]) if string_field else v[1:-1]
+    if string_field and HEX_RE.match(v):
+        try:
+            b = bytes.fromhex(v)
+        except ValueError:
+            return v
+        if k == "key":
+            b = b.replace(b"\x01", b",")
+        if k == "proctitle" or rtype == "EXECVE":
+            b = b.replace(b"\x00", b" ")
+        return clean(b.decode("utf-8", "replace").strip())
+    return v
+
+
+def parse_line(line):
+    raw, _, enr = line.rstrip("\n").partition("\x1d")
+    m = REC_RE.match(raw)
+    if not m:
+        return None
+    rtype, sec, ms, serial, rest = m.groups()
+    fields = {}
+    for k, v in FIELD_RE.findall(rest):
+        if k not in fields:
+            fields[k] = decode_field(rtype, k, v)
+    if enr:
+        mm = re.search(r"\bSYSCALL=(\w+)", enr)
+        if mm:
+            fields["_sc"] = mm.group(1)
+    return rtype, int(sec), int(ms), int(serial), fields
+
+
+def audit_log_files(start):
+    files = []
+    for p in glob.glob(os.path.join(AUDIT_DIR, "audit.log*")):
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            continue
+        if mt >= start - 300:
+            files.append((mt, p))
+    return [p for _, p in sorted(files)]
+
+
+def collect_events(start, end, files=None):
+    events = {}
+    lo, hi = int(start) - 2, int(end) + 3
+    for path in files if files is not None else audit_log_files(start):
+        try:
+            f = open(path, "r", encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                i = line.find("msg=audit(")
+                if i < 0:
+                    continue
+                j = line.find(".", i + 10)
+                sec = to_int(line[i + 10:j])
+                if sec is None or sec < lo or sec > hi:
+                    continue
+                rec = parse_line(line)
+                if not rec:
+                    continue
+                rtype, sec, ms, serial, fields = rec
+                ev = events.get((sec, serial))
+                if ev is None:
+                    ev = events[(sec, serial)] = {"t": sec + ms / 1000.0, "serial": serial}
+                if rtype == "SYSCALL":
+                    ev["SYSCALL"] = fields
+                elif rtype == "PATH":
+                    ev.setdefault("PATHS", []).append(fields)
+                elif rtype in ("CWD", "PROCTITLE", "SOCKADDR", "EXECVE"):
+                    ev[rtype] = fields
+                elif rtype == "BPF":
+                    ev.setdefault("BPF", []).append(fields)
+                else:
+                    ev.setdefault("OTHER", []).append((rtype, fields))
+    return sorted(events.values(), key=lambda e: (e["t"], e["serial"]))
+
+
+def sc_name(ev):
+    sc = ev.get("SYSCALL") or {}
+    if sc.get("_sc"):
+        return sc["_sc"]
+    nr = to_int(sc.get("syscall"))
+    if sc.get("arch") == "c000003e" and nr is not None:
+        return SYSCALLS_X64.get(nr, f"syscall {nr}")
+    return f"syscall {nr} (arch {sc.get('arch')})"
+
+
+def event_paths(ev):
+    cwd = (ev.get("CWD") or {}).get("cwd") or "/"
+    out = []
+    for p in sorted(ev.get("PATHS", []), key=lambda x: to_int(x.get("item")) or 0):
+        name = p.get("name", "")
+        if not name or name == "(null)":
+            continue
+        if not name.startswith("/"):
+            name = os.path.join(cwd, name)
+        out.append((os.path.normpath(name), p.get("nametype", "")))
+    return out
+
+
+def parse_saddr(h):
+    try:
+        b = bytes.fromhex(h or "")
+    except ValueError:
+        return "?", clean(h)
+    if len(b) < 2:
+        return "?", clean(h)
+    fam = int.from_bytes(b[0:2], "little")
+    if fam == 1:
+        p = b[2:]
+        if p[:1] == b"\x00":
+            return "unix", clean("@" + p[1:].split(b"\x00")[0].decode("utf-8", "replace"))
+        return "unix", clean(p.split(b"\x00")[0].decode("utf-8", "replace")) or "(unnamed)"
+    if fam == 2 and len(b) >= 8:
+        return "inet", f"{'.'.join(str(x) for x in b[4:8])}:{int.from_bytes(b[2:4], 'big')}"
+    if fam == 10 and len(b) >= 24:
+        ip = ipaddress.IPv6Address(bytes(b[8:24]))
+        return "inet6", f"[{ip}]:{int.from_bytes(b[2:4], 'big')}"
+    if fam == 16:
+        return "netlink", "netlink"
+    return f"family {fam}", clean(h)
+
+
+# ===================================================================== analysis
+def is_own(p):
+    return p.startswith(OWN_PREFIXES) or p == "/var/lib/easyanticheat_eos"
+
+
+def sensitive_label(p):
+    for pref, lab in SENSITIVE:
+        if p == pref.rstrip("/") or p.startswith(pref):
+            return lab
+    return None
+
+
+def device_class(p):
+    for rx, level, lab in DEVICES:
+        if re.match(rx, p):
+            return level, lab
+    return None
+
+
+def new_results():
+    counters = ["own_writes", "own_reads", "writes_other", "reads_other", "sys_writes",
+                "sensitive", "game", "devices", "proc_self", "mods", "net_sock", "netlink",
+                "unix", "inet", "mem", "kern", "misc", "inotify", "bpf_cmds", "b32", "perf",
+                "madvise"]
+    R = {k: Counter() for k in counters}
+    R.update({"proc_other": {}, "ptrace": {}, "pidfd": [], "pidfd_open": {},
+              "execs_self": [], "execs_child": [], "listen": 0, "iouring": 0, "memfd": 0,
+              "keys": 0, "bpf_progs": {}, "persist": [], "eacbin": [], "selfmod": [],
+              "auditlog": [], "config_change": [], "daemon": [], "eac_paths": set(),
+              "eac_events": 0, "eac_exe_events": 0, "lines": [], "tree": []})
+    return R
+
+
+class Ctx:
+    def __init__(self, eac_bin, start, end, game_re, pidmap, sampler_pids):
+        self.eac_bin = eac_bin
+        self.start = start
+        self.end = end
+        self.game_re = game_re
+        self.pidmap = dict(pidmap or {})
+        self.sampler_pids = set(sampler_pids or [])
+        self.tree = set()
+
+    def known(self, pid):
+        return pid in self.pidmap
+
+    def describe(self, pid):
+        if pid is None:
+            return t("pid_none")
+        info = self.pidmap.get(pid)
+        if not info:
+            return t("pid_unknown", pid=pid)
+        exe = info.get("exe") or ""
+        name = info.get("comm") or "?"
+        cmd = info.get("cmd") or ""
+        # under Wine the exe is the preloader; the command line holds the Windows program
+        m = re.search(r"([^\\/ ]+\.exe)\b", cmd, re.I)
+        if m and m.group(1).lower() not in name.lower():
+            name = f"{name} ({m.group(1)})"
+        if len(exe) > 60:
+            exe = "…/" + "/".join(exe.split("/")[-3:])
+        return f"{name} [PID {pid}]" + (f" {exe}" if exe else "")
+
+    def is_game(self, pid):
+        info = self.pidmap.get(pid) or {}
+        hay = " ".join([info.get("comm", ""), info.get("exe", ""), info.get("cmd", "")])
+        return bool(hay.strip()) and bool(self.game_re.search(hay))
+
+
+def classify_access(R, ctx, p, write, ok):
+    mode = "mode_write" if write else ("mode_read" if write is False else "mode_open")
+    if is_own(p):
+        (R["own_writes"] if write else R["own_reads"])[p] += 1
+        return
+    if p in BENIGN_DEV:
+        return
+    if ctx.game_re.search(p):
+        R["game"][(p, mode)] += 1
+        return
+    lab = sensitive_label(p)
+    if lab:
+        R["sensitive"][(lab, p, mode, ok)] += 1
+        return
+    dev = device_class(p)
+    if dev:
+        R["devices"][(dev[0], dev[1], p, mode)] += 1
+        return
+    m = re.match(r"^/proc/(\d+|self|thread-self)(?:/([^/]+))?", p)
+    if m:
+        target = m.group(1)
+        if target in ("self", "thread-self") or to_int(target) in ctx.tree:
+            R["proc_self"][p] += 1
+            return
+        pid = to_int(target)
+        e = R["proc_other"].setdefault(pid, {"subs": Counter(), "write": False, "secret": False})
+        sub = m.group(2) or ""
+        e["subs"][sub] += 1
+        e["write"] |= bool(write)
+        e["secret"] |= sub in PROC_SECRET
+        return
+    if not write:   # read, or openat2 with unknown mode, outside sensitive areas
+        R["reads_other"][(p, mode)] += 1
+    elif p.startswith("/sys/"):
+        R["sys_writes"][(p, ok)] += 1
+    else:
+        R["writes_other"][(p, ok)] += 1
+
+
+def event_text(ev, name, ctx):
+    """Description of an event without its timestamp (used to compress repeated lines)."""
+    sc = ev.get("SYSCALL") or {}
+    parts = [f"pid={sc.get('pid')}", name]
+    if name == "ptrace":
+        req = hexint(sc.get("a0"))
+        parts.append(PTRACE_REQS.get(req, str(req)))
+        parts.append("→ " + ctx.describe(hexint(sc.get("a1"))))
+    elif name in ("process_vm_readv", "process_vm_writev", "pidfd_open"):
+        parts.append("→ " + ctx.describe(hexint(sc.get("a0"))))
+    elif name == "socket":
+        parts.append(f"family={hexint(sc.get('a0'))}")
+    parts.append("ok" if sc.get("success") == "yes" else f"FAILED(exit={sc.get('exit')})")
+    paths = [p for p, nt in event_paths(ev) if nt != "PARENT"]
+    if paths:
+        parts.append(" ".join(paths[:3]))
+    if ev.get("SOCKADDR"):
+        parts.append("→ " + " ".join(parse_saddr(ev["SOCKADDR"].get("saddr"))))
+    if name in ("execve", "execveat") and ev.get("PROCTITLE"):
+        parts.append("cmd: " + ev["PROCTITLE"].get("proctitle", "")[:200])
+    key = sc.get("key")
+    if key and key != "(null)":
+        parts.append(f"[{key}]")
+    return " ".join(str(x) for x in parts)
+
+
+def handle_eac_event(R, ev, ctx):
+    sc = ev["SYSCALL"]
+    name = sc_name(ev)
+    ok = sc.get("success") == "yes"
+    pid = to_int(sc.get("pid"))
+    R["eac_events"] += 1
+    if sc.get("exe") == ctx.eac_bin:
+        R["eac_exe_events"] += 1
+    real = [(p, nt) for p, nt in event_paths(ev) if nt != "PARENT"]
+    game_only = bool(real) and all(ctx.game_re.search(p) for p, _ in real)
+    if name != "bpf" and not (name in OPEN_SC and game_only and R["game"].total() > 200):
+        if len(R["lines"]) < MAX_LINES * 4:
+            R["lines"].append((ev["t"], event_text(ev, name, ctx)))
+
+    if sc.get("arch") == "40000003":
+        R["b32"][name] += 1
+        return
+    if name in OPEN_SC:
+        if name == "creat":
+            write = True
+        elif name == "open":
+            write = bool((hexint(sc.get("a1")) or 0) & 0x243)
+        elif name == "openat":
+            write = bool((hexint(sc.get("a2")) or 0) & 0x243)
+        else:
+            write = None
+        for p, _ in real:
+            classify_access(R, ctx, p, write, ok)
+            if write is not False:
+                R["eac_paths"].add(p)
+    elif name in MOD_ACTIONS:
+        act = MOD_ACTIONS[name]
+        for p, _ in real:
+            cat = "own" if is_own(p) else ("game" if ctx.game_re.search(p) else "other")
+            if act == "act_mknod":
+                cat = "other"
+            R["mods"][(act, p, cat, ok)] += 1
+            R["eac_paths"].add(p)
+        if not real:
+            R["mods"][(act, None, "fd", ok)] += 1
+    elif name in ("execve", "execveat"):
+        ppid = to_int(sc.get("ppid"))
+        cmd = (ev.get("PROCTITLE") or {}).get("proctitle", "")
+        if sc.get("exe") == ctx.eac_bin and ppid not in ctx.tree and name == "execve":
+            R["execs_self"].append(ev["t"])
+        else:
+            R["execs_child"].append((ev["t"], pid, ppid, sc.get("exe"), cmd, ok))
+    elif name == "socket":
+        fam, typ, proto = (hexint(sc.get(x)) or 0 for x in ("a0", "a1", "a2"))
+        typ &= 0xF
+        if fam in (2, 10):
+            R["net_sock"][("IPv4" if fam == 2 else "IPv6", SOCK_TYPES.get(typ, str(typ)), ok)] += 1
+        elif fam == 17:
+            R["net_sock"][("PACKET (raw)", SOCK_TYPES.get(typ, str(typ)), ok)] += 1
+        elif fam == 16:
+            R["netlink"][proto] += 1
+    elif name in ("connect", "bind"):
+        fam, desc = parse_saddr((ev.get("SOCKADDR") or {}).get("saddr"))
+        if fam in ("inet", "inet6"):
+            R["inet"][(name, desc, ok)] += 1
+        else:
+            R["unix"][(name, desc if fam == "unix" else f"{fam}: {desc}", ok)] += 1
+    elif name == "listen":
+        R["listen"] += 1
+    elif name in ("process_vm_readv", "process_vm_writev"):
+        target = hexint(sc.get("a0"))
+        R["mem"][("read" if name == "process_vm_readv" else "write", target, ok)] += 1
+    elif name == "ptrace":
+        req, target = hexint(sc.get("a0")), hexint(sc.get("a1"))
+        e = R["ptrace"].setdefault(target, Counter())
+        e[PTRACE_REQS.get(req, str(req))] += 1
+    elif name == "pidfd_open":
+        if ok:
+            R["pidfd_open"][(pid, to_int(sc.get("exit")))] = hexint(sc.get("a0"))
+    elif name == "pidfd_getfd":
+        target = R["pidfd_open"].get((pid, hexint(sc.get("a0"))))
+        R["pidfd"].append((target, ok))
+    elif name == "process_madvise":
+        R["madvise"][ok] += 1
+    elif name in ("io_uring_setup", "io_uring_register"):
+        R["iouring"] += 1
+    elif name in KERN_SC:
+        detail = " ".join(p for p, _ in real) or f"a0={sc.get('a0')}"
+        R["kern"][(name, detail, ok)] += 1
+    elif name == "memfd_create":
+        R["memfd"] += 1
+    elif name in ("add_key", "request_key", "keyctl"):
+        R["keys"] += 1
+    elif name in ("memfd_secret", "userfaultfd", "fanotify_init", "fanotify_mark"):
+        R["misc"][(name, " ".join(p for p, _ in real), ok)] += 1
+    elif name == "perf_event_open":
+        target = (hexint(sc.get("a1")) or 0) & 0xFFFFFFFF
+        R["perf"]["all" if target == 0xFFFFFFFF else ("self" if target == 0 or target in ctx.tree
+                                                       else target)] += 1
+    elif name == "inotify_add_watch":
+        for p, _ in real:
+            R["inotify"][p] += 1
+    elif name == "bpf":
+        cmd = hexint(sc.get("a0"))
+        R["bpf_cmds"][BPF_CMDS.get(cmd, f"cmd {cmd}")] += 1
+
+
+def handle_other_event(R, ev):
+    sc = ev["SYSCALL"]
+    key = sc.get("key") or ""
+    if "eacm_" not in key:
+        return
+    entry = {"t": ev["t"], "exe": sc.get("exe"), "comm": sc.get("comm"),
+             "pid": to_int(sc.get("pid")), "sc": sc_name(ev), "ok": sc.get("success") == "yes",
+             "paths": [p for p, nt in event_paths(ev) if nt != "PARENT"]}
+    if "eacm_persist" in key:
+        R["persist"].append(entry)
+    elif "eacm_eacbin" in key:
+        R["eacbin"].append(entry)
+    elif "eacm_self" in key:
+        R["selfmod"].append(entry)
+    elif "eacm_auditlog" in key and sc.get("exe") not in AUDITD_EXES:
+        R["auditlog"].append(entry)
+
+
+def analyze(evs, ctx):
+    R = new_results()
+    # the window starts exactly at the pre-EAC snapshot, so that reloading the rules right
+    # before a session is never reported as an audit configuration change
+    lo, hi = ctx.start, ctx.end + 3
+    first_eac = {}     # pid -> moment it became the EAC binary
+    child_since = {}   # pid -> exec time of a child of EAC
+    execs = []
+    for ev in evs:
+        sc = ev.get("SYSCALL")
+        if not sc or not (lo <= ev["t"] <= hi):
+            continue
+        pid = to_int(sc.get("pid"))
+        if pid and pid not in ctx.pidmap:      # names for processes we only saw in audit
+            ctx.pidmap[pid] = {"comm": sc.get("comm", ""), "exe": sc.get("exe", ""),
+                               "cmd": (ev.get("PROCTITLE") or {}).get("proctitle", "")}
+        if sc.get("exe") == ctx.eac_bin and pid and pid > 1:
+            first_eac[pid] = min(first_eac.get(pid, ev["t"]), ev["t"])
+        if sc_name(ev) in ("execve", "execveat") and sc.get("success") == "yes":
+            execs.append(ev)
+    tree = set(first_eac) | {p for p in ctx.sampler_pids if p and p > 1}
+    changed = True
+    while changed:
+        changed = False
+        for ev in execs:
+            sc = ev["SYSCALL"]
+            pid, ppid = to_int(sc.get("pid")), to_int(sc.get("ppid"))
+            if pid and pid > 1 and pid not in tree and ppid in tree:
+                tree.add(pid)
+                child_since[pid] = ev["t"]
+                changed = True
+    ctx.tree = tree
+    R["tree"] = sorted(tree)
+
+    def belongs(ev, sc):
+        """Does the event belong to EAC? What a process did BEFORE it exec'd EAC does not."""
+        if sc.get("exe") == ctx.eac_bin:
+            return True
+        pid = to_int(sc.get("pid"))
+        if pid in child_since:
+            return ev["t"] >= child_since[pid] - 0.001
+        if pid in first_eac:
+            return ev["t"] >= first_eac[pid]
+        return pid in tree
+
+    for ev in evs:
+        if not (lo <= ev["t"] <= hi):
+            continue
+        sc = ev.get("SYSCALL")
+        for rtype, f in ev.get("OTHER", []):
+            if rtype == "CONFIG_CHANGE":
+                R["config_change"].append((ev["t"], f))
+            elif rtype.startswith("DAEMON_") and rtype != "DAEMON_ROTATE":
+                R["daemon"].append((ev["t"], rtype, f))
+        for f in ev.get("BPF", []):
+            prog = f.get("prog-id")
+            e = R["bpf_progs"].setdefault(prog, {"load": None, "unload": None, "eac": False})
+            if f.get("op") == "LOAD":
+                e["load"] = ev["t"]
+                e["eac"] = bool(sc and belongs(ev, sc))
+            elif f.get("op") == "UNLOAD":
+                e["unload"] = ev["t"]
+        if not sc:
+            continue
+        if belongs(ev, sc):
+            handle_eac_event(R, ev, ctx)
+        else:
+            handle_other_event(R, ev)
+    return R
+
+
+def writers_by_path(R):
+    attr = {}
+    for e in R["persist"]:
+        for p in e["paths"]:
+            attr.setdefault(p, []).append(e)
+    return attr
+
+
+def classify_change(ch, attr, eac_paths):
+    p = ch["path"]
+    if p in eac_paths:
+        return "critical", t("who_eac")
+    ws = attr.get(p, [])
+    if ws and all(PKG_EXE_RE.search(w.get("exe") or "") for w in ws):
+        return "info", t("who_pkg")
+    if ws:
+        who = sorted({f"{w.get('comm')} ({w.get('exe')})" for w in ws})
+        return "critical", t("who_other", who=", ".join(who[:3]))
+    return "critical", t("who_unknown")
+
+
+def ptrace_ops(counter):
+    order = [("PEEKDATA", "ops_peek"), ("PEEKTEXT", "ops_peek"), ("POKEDATA", "ops_poke"),
+             ("POKETEXT", "ops_poke"), ("SYSCALL", "ops_syscall"), ("GETREGSET", "ops_getregs"),
+             ("GETREGS", "ops_getregs"), ("SETREGSET", "ops_setregs"), ("SETREGS", "ops_setregs"),
+             ("CONT", "ops_cont")]
+    agg, used = Counter(), set()
+    for req, key in order:
+        if counter.get(req):
+            agg[key] += counter[req]
+            used.add(req)
+    parts = []
+    if counter.get("SEIZE") or counter.get("ATTACH"):
+        parts.append(t("ops_attach"))
+        used |= {"SEIZE", "ATTACH"}
+    for key in ("ops_peek", "ops_poke", "ops_syscall", "ops_getregs", "ops_setregs", "ops_cont"):
+        if agg.get(key):
+            parts.append(t(key, n=agg[key]))
+    for req, n in sorted(counter.items()):
+        if req not in used and req != "DETACH":
+            parts.append(t("ops_other", req=req, n=n))
+    if counter.get("DETACH"):
+        parts.append(t("ops_detach"))
+    text = ", ".join(parts)
+    if agg.get("ops_syscall") and agg.get("ops_poke"):
+        text += t("n_injection")
+    return text
+
+
+class Findings:
+    def __init__(self):
+        self.critical, self.notable, self.info = [], [], []
+
+    def add(self, level, text):
+        {"critical": self.critical, "notable": self.notable}.get(level, self.info).append(text)
+
+
+def compile_findings(R, ctx, extra):
+    F = Findings()
+    crit = lambda s: F.add("critical", s)   # noqa: E731
+    note = lambda s: F.add("notable", s)    # noqa: E731
+    info = lambda s: F.add("info", s)       # noqa: E731
+    failed = lambda ok: "" if ok else t("failed")   # noqa: E731
+
+    for (lab, p, mode, ok), n in sorted(R["sensitive"].items()):
+        crit(t("f_sensitive", label=t(lab), path=p, mode=t(mode),
+               failed="" if ok else t("failed_blocked"), n=times(n)))
+    for (p, ok), n in sorted(R["writes_other"].items()):
+        crit(t("f_write_other", path=p, failed=failed(ok), n=times(n)))
+    for (p, ok), n in sorted(R["sys_writes"].items()):
+        crit(t("f_sys_write", path=p, failed=failed(ok), n=times(n)))
+    # /proc of other processes
+    inventory = []
+    for pid, e in sorted(R["proc_other"].items(), key=lambda x: x[0] or 0):
+        subs = ", ".join(f"{s or '/'}{times(n)}" for s, n in sorted(e["subs"].items()))
+        if ctx.is_game(pid):
+            note(t("n_proc_game", desc=ctx.describe(pid), subs=subs))
+        elif e["write"]:
+            crit(t("f_proc_write", desc=ctx.describe(pid), subs=subs))
+        elif e["secret"]:
+            crit(t("f_proc_secret", desc=ctx.describe(pid), subs=subs))
+        else:
+            inventory.append(pid)
+    if inventory:
+        names = []
+        for pid in inventory:
+            nm = (ctx.pidmap.get(pid) or {}).get("comm") or f"PID {pid}"
+            if nm not in names:
+                names.append(nm)
+        shown = ", ".join(names[:14]) + (" …" if len(names) > 14 else "")
+        note(t("n_inventory", n=len(inventory), names=shown))
+    for (lvl, lab, p, mode), n in sorted(R["devices"].items()):
+        if lvl == "critical":
+            crit(t("f_device", label=t(lab), path=p, mode=t(mode), n=times(n)))
+        else:
+            info(t("i_device", label=t(lab), path=p, mode=t(mode), n=times(n)))
+    for (act, p, cat, ok), n in sorted(R["mods"].items(), key=str):
+        line = t("f_mod", action=t(act), path=p or t("fd_nopath"), failed=failed(ok), n=times(n))
+        (info if cat in ("own", "game", "fd") else crit)(line)
+    for ts, pid, ppid, exe, cmd, ok in R["execs_child"]:
+        crit(t("f_child", t=fmt_ts(ts, "%H:%M:%S"), cmd=cmd or exe, exe=exe, pid=pid, ppid=ppid,
+               failed=failed(ok)))
+    for (fam, typ, ok), n in sorted(R["net_sock"].items()):
+        crit(t("f_sock", fam=fam, typ=typ, failed=failed(ok), n=times(n)))
+    for (name, dest, ok), n in sorted(R["inet"].items()):
+        crit(t("f_connect" if name == "connect" else "f_bind", dest=dest, failed=failed(ok),
+               n=times(n)))
+    for proto, n in sorted(R["netlink"].items()):
+        lvl = NETLINK_LEVEL.get(proto, "info")
+        lab = t(f"nl_{proto}") if f"nl_{proto}" in MSG["en"] else t("nl_other", p=proto)
+        {"critical": lambda: crit(t("f_netlink", label=lab, n=times(n))),
+         "notable": lambda: note(t("n_netlink", label=lab, n=times(n)))}.get(
+            lvl, lambda: info(t("i_netlink", label=lab, n=times(n))))()
+    for (name, path, ok), n in sorted(R["unix"].items()):
+        if path.startswith("/run/user/"):
+            crit(t("f_unix_session", path=path, failed=failed(ok), n=times(n)))
+        else:
+            info(t("i_unix", name=name, path=path, failed=failed(ok), n=times(n)))
+    if R["listen"]:
+        info(t("i_listen", n=R["listen"]))
+    # memory of other processes
+    for (op, pid, ok), n in sorted(R["mem"].items(), key=str):
+        desc = ctx.describe(pid)
+        if op == "read":
+            if ctx.is_game(pid):
+                note(t("n_mem_game", desc=desc, n=times(n)))
+            elif not ctx.known(pid):
+                note(t("n_mem_unknown", desc=desc, n=times(n)))
+            else:
+                crit(t("f_mem_read", desc=desc, failed=failed(ok), n=times(n)))
+        else:
+            if ctx.is_game(pid):
+                note(t("n_mem_write_game", desc=desc, n=times(n)))
+            else:
+                crit(t("f_mem_write", desc=desc, failed=failed(ok), n=times(n)))
+    for pid, counter in sorted(R["ptrace"].items(), key=lambda x: x[0] or 0):
+        ops = ptrace_ops(counter)
+        if ctx.is_game(pid):
+            note(t("n_ptrace_game", desc=ctx.describe(pid), ops=ops))
+        elif not ctx.known(pid):
+            note(t("n_ptrace_unknown", desc=ctx.describe(pid), ops=ops))
+        else:
+            crit(t("f_ptrace_other", desc=ctx.describe(pid), ops=ops))
+    pidfd = Counter(R["pidfd"])
+    for (pid, ok), n in sorted(pidfd.items(), key=str):
+        if pid is None or not ctx.known(pid):
+            note(t("n_pidfd_unknown", n=times(n)))
+        elif ctx.is_game(pid):
+            note(t("n_pidfd_game", desc=ctx.describe(pid), n=times(n)))
+        else:
+            crit(t("f_pidfd_other", desc=ctx.describe(pid), n=times(n)))
+    for ok, n in R["madvise"].items():
+        info(t("i_madvise", n=times(n)))
+    if R["iouring"]:
+        crit(t("f_iouring", n=times(R["iouring"])))
+    for (name, detail, ok), n in sorted(R["kern"].items()):
+        crit(t("f_kern", name=name, detail=detail, failed=failed(ok), n=times(n)))
+    for (name, detail, ok), n in sorted(R["misc"].items()):
+        if name == "memfd_secret":
+            crit(t("f_memfd_secret", n=times(n)))
+        elif name.startswith("fanotify"):
+            crit(t("f_fanotify", detail=detail, n=times(n)))
+        else:
+            info(t("i_userfaultfd", n=times(n)))
+    for target, n in sorted(R["perf"].items(), key=str):
+        if target == "all":
+            crit(t("f_perf_all", n=times(n)))
+        elif target == "self":
+            info(t("i_perf_self", n=times(n)))
+        elif ctx.is_game(target):
+            note(t("n_perf_game", desc=ctx.describe(target), n=times(n)))
+        else:
+            crit(t("f_perf_other", desc=ctx.describe(target), n=times(n)))
+    for p, n in sorted(R["inotify"].items()):
+        if sensitive_label(p) and not ctx.game_re.search(p):
+            crit(t("f_inotify_sens", path=p, n=times(n)))
+        else:
+            info(t("i_inotify", path=p, n=times(n)))
+    if R["bpf_cmds"].get("OBJ_PIN"):
+        crit(t("f_bpf_pin", n=times(R["bpf_cmds"]["OBJ_PIN"])))
+    left = [pid for pid, e in R["bpf_progs"].items() if e["eac"] and e["load"] and not e["unload"]]
+    if left:
+        crit(t("f_bpf_left", ids=", ".join(map(str, left[:20]))))
+    for name, n in sorted(R["b32"].items()):
+        crit(t("f_b32", name=name, n=times(n)))
+    for e in R["eacbin"]:
+        crit(t("f_eacbin", who=f"{e['comm']} ({e['exe']})", paths=" ".join(e["paths"])))
+    for e in R["selfmod"]:
+        crit(t("f_selfmod", who=f"{e['comm']} ({e['exe']})"))
+    for e in R["auditlog"]:
+        crit(t("f_auditlog", who=f"{e['comm']} ({e['exe']})", sc=e["sc"], paths=" ".join(e["paths"])))
+    for ts, f in R["config_change"]:
+        who = " ".join(f"{k}={clean(str(f[k]), 120)}" for k in ("pid", "comm", "exe", "auid")
+                       if f.get(k) not in (None, "", "4294967295", "-1"))
+        crit(t("f_config_change", t=fmt_ts(ts, "%H:%M:%S"), op=f.get("op"), key=f.get("key"),
+               who=f" ({who})" if who else ""))
+    for ts, rtype, f in R["daemon"]:
+        crit(t("f_daemon", type=rtype, t=fmt_ts(ts, "%H:%M:%S")))
+    # integrity of the system
+    attr = writers_by_path(R)
+    for ch in extra.get("integ_changes", []):
+        lvl, who = classify_change(ch, attr, R["eac_paths"])
+        F.add(lvl, t("f_integ", kind=t(ch["kind"]), path=ch["path"], who=who))
+    for lvl, text in extra.get("integ_state", []):
+        F.add(lvl, text)
+    # packet-level network
+    nft = extra.get("nft") or {}
+    if (nft.get("out_packets") or 0) or (nft.get("in_packets") or 0):
+        crit(t("f_nft_packets", out=nft.get("out_packets"), outb=nft.get("out_bytes"),
+               inn=nft.get("in_packets")))
+    for line in extra.get("net_log", [])[:30]:
+        crit(t("f_net_packet", line=line))
+    # sampling
+    smp = extra.get("sampler")
+    if smp is not None:
+        for (proto, local, remote), n in sorted(smp.eac_inet.items()):
+            crit(t("f_inet_held", proto=proto, local=local, remote=remote, n=n))
+        for target in sorted(smp.fd):
+            if target.startswith(("socket", "pipe", "anon_inode")) or is_own(target) \
+                    or ctx.game_re.search(target):
+                continue
+            lab, dev = sensitive_label(target), device_class(target)
+            if lab:
+                crit(t("f_fd_sensitive", label=t(lab), path=target))
+            elif dev and dev[0] == "critical":
+                crit(t("f_fd_device", label=t(dev[1]), path=target))
+        main = set(R["tree"])
+        for pid, pinfo in sorted(smp.eac_procs.items()):
+            exe = (pinfo.get("exe") or "").replace(" (deleted)", "")
+            if exe and exe != ctx.eac_bin and pid not in main:
+                crit(t("f_foreign_proc", comm=pinfo.get("comm"), pid=pid, exe=exe))
+    for p in extra.get("bpf_leftover") or []:
+        crit(t("f_bpf_leftover", id=p.get("id"), type=p.get("type"), name=p.get("name", "?")))
+    # eBPF programs: worth knowing
+    loads = [e for e in R["bpf_progs"].values() if e["eac"] and e["load"]]
+    progs = extra.get("bpf_progs") or []
+    n_progs = max(len(loads), len(progs))
+    if n_progs:
+        names = ""
+        if progs:
+            names = ": " + ", ".join(f"{p['name']} ({p['type']})" for p in progs[:12])
+        text = t("n_bpf_progs", n=n_progs, names=names)
+        if not progs or any(p["type"] in ("lsm", "tracing", "kprobe", "tracepoint",
+                                          "raw_tracepoint", "perf_event") for p in progs):
+            text += "\n" + t("n_bpf_explain").strip()
+        note(text)
+    if extra.get("eac_hash_changed"):
+        note(t("n_eac_updated"))
+    # information, grouped
+    dirs = Counter()
+    memfd = 0
+    for (p, mode), n in R["reads_other"].items():
+        if p.startswith("/memfd:"):
+            memfd += n
+        else:
+            dirs[os.path.dirname(p)] += 1
+    for d, n in dirs.most_common(12):
+        hint = t("i_hint_libs") if "/lib" in d else ""
+        info(t("i_reads_dir", n=n, dir=d, hint=hint))
+    if memfd:
+        info(t("i_memfd_open", n=memfd))
+    if R["proc_self"]:
+        info(t("i_proc_self", n=R["proc_self"].total()))
+    if R["memfd"]:
+        info(t("i_memfd_create", n=R["memfd"]))
+    if R["keys"]:
+        info(t("i_keys", n=R["keys"]))
+    return F
+
+
+def bpf_session_progs(snaps, start, eac_pids):
+    found = {}
+    for s in snaps or []:
+        for p in s.get("progs") or []:
+            pids = {x.get("pid") for x in p.get("pids", []) or []}
+            comms = {x.get("comm", "") for x in p.get("pids", []) or []}
+            mine = bool(pids & eac_pids) or any(c.startswith("easyanticheat") for c in comms)
+            if mine or (p.get("loaded_at") or 0) >= start - 5:
+                found[p.get("id")] = {"id": p.get("id"), "type": p.get("type"),
+                                      "name": clean(p.get("name", "?"), 64), "mine": mine}
+    return list(found.values())
+
+
+def bpf_links_for(snaps, prog_ids):
+    out = Counter()
+    for s in snaps or []:
+        for lk in s.get("links") or []:
+            if lk.get("prog_id") in prog_ids:
+                desc = [str(lk.get("type"))]
+                for k in ("attach_type", "tp_name", "func_name", "target_name", "target_obj_id",
+                          "target_btf_id", "cgroup_id"):
+                    if k in lk:
+                        desc.append(f"{k}={lk[k]}")
+                out[" ".join(desc)] += 1
+    return out
+
+
+# ===================================================================== report
+def compress_lines(lines):
+    """Collapse consecutive identical events: 'HH:MM:SS.mmm–HH:MM:SS.mmm text ×N'."""
+    out = []
+    run = None   # [first_t, last_t, text, n]
+    for ts, text in lines:
+        if run and run[2] == text:
+            run[1] = ts
+            run[3] += 1
+            continue
+        if run:
+            out.append(run)
+        run = [ts, ts, text, 1]
+    if run:
+        out.append(run)
+
+    def stamp(ts):
+        return f"{fmt_ts(ts, '%H:%M:%S')}.{int(round((ts % 1) * 1000)) % 1000:03d}"
+
+    res = []
+    for first, last, text, n in out:
+        if n == 1:
+            res.append(f"{stamp(first)} {text}")
+        else:
+            res.append(f"{stamp(first)}–{stamp(last)} {text}  ×{n}")
+    return res
+
+
+def header(title):
+    return f"── {title} " + "─" * max(4, 72 - len(title) - 4)
+
+
+def build_report(meta, R, F, health, extra):
+    L = []
+    w = L.append
+    start, end = meta["start"], meta["end"]
+    bar = "═" * 72
+    w(bar)
+    w(" " + t("rep_title", version=VERSION) + (t("rep_test") if meta.get("simulate") else ""))
+    w(" " + t("rep_session", id=meta["id"]))
+    w(bar)
+    w(t("rep_start", t=fmt_ts(start)))
+    w(t("rep_end", t=fmt_ts(end), d=fmt_dur(end - start)))
+    w(t("rep_bin", path=meta.get("eac_bin")))
+    if meta.get("eac_hash"):
+        w(t("rep_sha", sha=meta["eac_hash"]))
+    if extra.get("eac_hash_note"):
+        w("           " + extra["eac_hash_note"])
+    w("")
+    verdict = health["verdict"]
+    if verdict == "ok":
+        w(t("v_ok"))
+        if F.notable:
+            w(t("v_ok_notable", n=len(F.notable)))
+    elif verdict == "alert":
+        w(t("v_alert", n=len(F.critical)))
+    else:
+        w(t("v_incomplete") + (t("v_incomplete_alerts", n=len(F.critical)) if F.critical else ""))
+    w("")
+    w(header(t("sec_integrity")))
+    for line in health["lines"]:
+        w(" " + line)
+    for r in health["reasons"]:
+        w(f" {t('problem')} {r}")
+    for n in meta.get("notes", []) + extra.get("notes", []):
+        w(f" {t('note')} {n}")
+    w("")
+    for title, items in ((t("sec_critical"), F.critical), (t("sec_notable"), F.notable)):
+        w(header(title))
+        if not items:
+            w(" " + t("none"))
+        for i, a in enumerate(items[:300], 1):
+            w(f" {i:3d}. " + a.replace("\n", "\n      "))
+        if len(items) > 300:
+            w("      " + t("and_more", n=len(items) - 300))
+        w("")
+    w(header(t("sec_summary")))
+    rows = [
+        (t("sum_tree"), f"{len(R['tree'])} ({', '.join(map(str, R['tree'][:10]))})"),
+        (t("sum_events"), R["eac_events"]),
+        (t("sum_starts"), len(R["execs_self"])),
+        (t("sum_own"), t("sum_files", n=R["own_writes"].total(), files=len(R["own_writes"]))),
+        (t("sum_game"), t("sum_files", n=R["game"].total(), files=len(R["game"]))),
+        (t("sum_sensitive"), R["sensitive"].total()),
+        (t("sum_other_writes"), R["writes_other"].total() + R["sys_writes"].total()),
+        (t("sum_children"), len(R["execs_child"])),
+        (t("sum_sockets"), R["net_sock"].total()),
+    ]
+    nft = extra.get("nft")
+    if nft:
+        rows.append((t("sum_packets"), t("sum_packets_val", out=nft.get("out_packets"),
+                                         inn=nft.get("in_packets"))))
+    rows += [
+        (t("sum_inventory"), len(R["proc_other"])),
+        (t("sum_ptrace"), sum(c.total() for c in R["ptrace"].values())),
+        (t("sum_mem_read"), sum(n for k, n in R["mem"].items() if k[0] == "read")),
+        (t("sum_mem_write"), sum(n for k, n in R["mem"].items() if k[0] != "read")),
+        (t("sum_bpf"), R["bpf_cmds"].total()),
+        (t("sum_bpf_progs"), sum(1 for e in R["bpf_progs"].values() if e["eac"] and e["load"])),
+    ]
+    width = max(len(r[0]) for r in rows) + 2
+    for label, value in rows:
+        w(f" {label.ljust(width)}{value}")
+    w("")
+    w(header(t("sec_details")))
+
+    def section(title, items, limit=60):
+        w(f" ▸ {title}")
+        if not items:
+            w("     " + t("nothing"))
+        for r in items[:limit]:
+            w(f"     {r}")
+        if len(items) > limit:
+            w("     " + t("and_more", n=len(items) - limit))
+
+    section(t("d_own"), [f"{p}{times(n)}" for p, n in R["own_writes"].most_common()])
+    section(t("d_game"), [f"{p} ({t(m)}){times(n)}" for (p, m), n in R["game"].most_common()], 25)
+    section(t("d_info"), F.info, 120)
+    section(t("d_proc"), extra.get("proc_lines", []))
+    section(t("d_fd", s=extra.get("interval", 5)), extra.get("fd_lines", []), 80)
+    section(t("d_bpf_cmds"), [f"{c}: {n}" for c, n in R["bpf_cmds"].most_common()])
+    section(t("d_bpf_progs"), extra.get("bpf_lines", []), 80)
+    section(t("d_journal"), extra.get("journal", []), 150)
+    section(t("d_game_net"), extra.get("game_net_lines", []), 40)
+    section(t("d_persist"), [f"{fmt_ts(e['t'], '%H:%M:%S')} {e['comm']} ({e['exe']}) {e['sc']} "
+                             f"{' '.join(e['paths'])}" for e in R["persist"]], 80)
+    w("")
+    w(header(t("sec_limits")))
+    for k in ("lim1", "lim2", "lim3", "lim4", "lim5", "lim6"):
+        w(" " + t(k).replace("\n", "\n "))
+    w("")
+    w(header(t("sec_events")))
+    lines = compress_lines(R["lines"])
+    if not lines:
+        w(" " + t("none"))
+    for line in lines[:MAX_LINES]:
+        w(" " + line)
+    if len(lines) > MAX_LINES:
+        w(" " + t("lines_truncated", n=MAX_LINES))
+    w("")
+    return "\n".join(L) + "\n"
+
+
+def notify_safe(s):
+    """Notification servers may interpret markup in the body: neutralise it."""
+    return s.replace("\n", " ").replace("\r", " ").replace("<", "‹").replace(">", "›") \
+            .replace("&", "+")
+
+
+def make_summary(meta, R, F, health, extra):
+    start, end = meta["start"], meta["end"]
+    span = f"{fmt_ts(start, '%H:%M')}–{fmt_ts(end, '%H:%M')} ({fmt_dur(end - start)})"
+    pre = t("sm_test") if meta.get("simulate") else ""
+    session = t("sm_session", span=span)
+    v = health["verdict"]
+    if v == "ok":
+        title = t("sm_title_ok", pre=pre)
+        net = t("sm_net_packets") if extra.get("nft") else t("sm_net_sockets")
+        body = t("sm_ok_body", session=session, notable=len(F.notable), net=net)
+    elif v == "alert":
+        title = t("sm_title_alert", pre=pre, n=len(F.critical))
+        body = f"{session} · " + " · ".join(a[:90] for a in F.critical[:2])
+    else:
+        title = t("sm_title_incomplete", pre=pre)
+        body = f"{session} · " + " · ".join(r[:90] for r in health["reasons"][:2])
+        if F.critical:
+            body += " · " + t("sm_more_alerts", n=len(F.critical))
+    if extra.get("eac_hash_changed"):
+        body += " · " + t("sm_eac_updated")
+    return (f"VERDICT={v}\nCRITICAL={len(F.critical)}\nNOTABLE={len(F.notable)}\n"
+            f"TITLE={notify_safe(title)}\nBODY={notify_safe(body)}\nID={meta['id']}\n"
+            f"LANG={LANG}\n")
+
+
+def evaluate_health(meta, R, sampler, pre_h, post_h, extra, F):
+    lines, reasons = [], []
+    exp = extra.get("expected_rules", expected_rule_count())
+    if pre_h.get("ok"):
+        lines.append(t("h_auditd_ok", pid=pre_h.get("auditd_pid"), rules=pre_h.get("rules"),
+                       expected=exp))
+        if exp and (pre_h.get("rules") or 0) < exp:
+            reasons.append(t("r_rules_partial", loaded=pre_h.get("rules"), expected=exp))
+    else:
+        reasons.append(t("r_start_unreadable"))
+    if post_h.get("ok"):
+        if post_h.get("enabled") == 0:
+            reasons.append(t("r_disabled_end"))
+        lost = (post_h.get("lost") or 0) - (pre_h.get("lost") or 0)
+        if lost > 0:
+            reasons.append(t("r_lost", n=lost))
+        else:
+            lines.append(t("h_no_lost"))
+        if pre_h.get("auditd_pid") and post_h.get("auditd_pid") != pre_h.get("auditd_pid"):
+            reasons.append(t("r_auditd_restart"))
+        if pre_h.get("rules_hash") and post_h.get("rules_hash") != pre_h.get("rules_hash"):
+            reasons.append(t("r_rules_changed"))
+        else:
+            lines.append(t("h_rules_same"))
+        if post_h.get("enabled") == 2:
+            lines.append(t("h_locked"))
+    else:
+        reasons.append(t("r_end_unreadable"))
+    if sampler is not None:
+        for _, msg in sampler.anomalies:
+            reasons.append(msg)
+        lines.append(t("h_samples", samples=sampler.samples, checks=sampler.health_checks))
+        if sampler.fd_denied:
+            extra.setdefault("notes", []).append(t("note_fd_denied"))
+        for e in sampler.errors:
+            extra.setdefault("notes", []).append(t("note_sampling_error", err=e))
+    nft_ok, nft_msg = extra.get("nft_status", (False, ""))
+    if nft_ok:
+        lines.append(t("h_nft_ok", msg=nft_msg))
+    elif not meta.get("simulate"):
+        lines.append(t("h_nft_partial", msg=nft_msg))
+    if not meta.get("simulate"):
+        # without data about EAC we must never say "nothing suspicious"
+        if R["eac_exe_events"] == 0:
+            reasons.append(t("r_no_eac_events"))
+        else:
+            lines.append(t("h_caught", n=R["eac_exe_events"]))
+        if sampler is not None and sampler.eac_samples == 0:
+            reasons.append(t("r_no_cgroup"))
+    if meta.get("late"):
+        lines.append(t("h_late"))
+    if extra.get("analysis_error"):
+        reasons.append(t("r_analysis", err=extra["analysis_error"]))
+    verdict = "incomplete" if reasons else ("alert" if F.critical else "ok")
+    return {"verdict": verdict, "reasons": reasons, "lines": lines}
+
+
+def proc_lines(sampler):
+    out = []
+    for pid, info in sorted(sampler.eac_procs.items()):
+        out.append(t("p_proc", pid=pid, comm=info.get("comm"), exe=info.get("exe"),
+                     ppid=info.get("ppid")))
+    st = sampler.status
+    if st:
+        out.append(t("p_mem", rss=sampler.max_rss, threads=sampler.max_threads))
+        cap = st.get("CapEff")
+        if cap:
+            full = (to_int(cap, 16) or 0) >= 0x1ffffffffff
+            out.append(t("p_caps", cap=cap) + (t("p_caps_full") if full else ""))
+        out.append(t("p_sec", seccomp=st.get("Seccomp"), nnp=st.get("NoNewPrivs")))
+    return out
+
+
+def fd_lines(sampler, ctx):
+    rows = []
+    for target, n in sampler.fd.most_common():
+        m = re.match(r"^/proc/(\d+)(/.*)?$", target)
+        owner = t("fd_owner", desc=ctx.describe(to_int(m.group(1)))) if m else ""
+        rows.append(f"{target}{owner}{times(n)}")
+    return rows
+
+
+def bpf_lines(sampler, snaps_post, progs, meta):
+    lines = [t("b_prog", id=p["id"], type=p["type"], name=p["name"]) +
+             ("" if p["mine"] else t("b_unconfirmed")) for p in progs]
+    for desc, n in bpf_links_for(sampler.bpf_snaps, {p["id"] for p in progs}).most_common():
+        lines.append(t("b_link", desc=desc) + times(n))
+    if sampler.bpf_enabled and not sampler.bpf_snaps and not meta.get("simulate"):
+        lines.append(t("b_none"))
+    for s in list(sampler.bpf_snaps) + list(snaps_post):
+        if s.get("err"):
+            lines.append(t("b_err", label=s.get("label"), err=s["err"]))
+    if not sampler.bpf_enabled:
+        lines.append(t("b_disabled"))
+    return lines
+
+
+def render_session(conf, meta, evs, sampler, extra, post_h):
+    """Pure part of finalize(): events + samples → (report, summary, findings, health)."""
+    ctx = Ctx(meta.get("eac_bin") or conf["EAC_BIN"], meta["start"], meta["end"],
+              make_game_re(conf), sampler.pidmap, set(sampler.eac_procs))
+    try:
+        R = analyze(evs, ctx)
+    except Exception:  # noqa: BLE001
+        R = new_results()
+        extra["analysis_error"] = traceback.format_exc(limit=3).strip().splitlines()[-1]
+    extra["proc_lines"] = proc_lines(sampler)
+    extra["fd_lines"] = fd_lines(sampler, ctx)
+    extra["game_net_lines"] = [t("game_net_line", comm=c, peer=p, n=times(n))
+                               for (c, p), n in sampler.game_net.most_common()]
+    progs = bpf_session_progs(sampler.bpf_snaps, meta["start"], set(sampler.eac_procs))
+    extra["bpf_progs"] = progs
+    extra["bpf_lines"] = bpf_lines(sampler, extra.get("bpf_snaps_post", []), progs, meta)
+    try:
+        F = compile_findings(R, ctx, extra)
+    except Exception:  # noqa: BLE001
+        F = Findings()
+        extra["analysis_error"] = traceback.format_exc(limit=3).strip().splitlines()[-1]
+    health = evaluate_health(meta, R, sampler, meta.get("health") or {}, post_h, extra, F)
+    return (build_report(meta, R, F, health, extra), make_summary(meta, R, F, health, extra),
+            F, health)
+
+
+# ===================================================================== session
+def new_session_id(simulate):
+    return ("test-" if simulate else "") + time.strftime("%Y%m%d-%H%M%S")
+
+
+def eac_hash(conf):
+    try:
+        return sha256_file(conf["EAC_BIN"])
+    except OSError:
+        return None
+
+
+def cleanup_old(conf):
+    days = to_int(conf.get("RETENTION_DAYS")) or 3
+    now = time.time()
+    for pattern, age in ((os.path.join(REPORT_DIR, "*"), days * 86400),
+                         (os.path.join(SESSION_DIR, "*"), 86400)):
+        for d in glob.glob(pattern):
+            try:
+                if now - os.path.getmtime(d) > age:
+                    shutil.rmtree(d, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def cmd_pre(simulate=False):
+    """Runs BEFORE EAC starts: the integrity baseline. Must be fast."""
+    conf = load_conf()
+    set_language(conf.get("LANGUAGE"))
+    ensure_dirs(conf)
+    notes = []
+    try:
+        if refresh_rules(conf, notes):
+            time.sleep(0.3)   # keep the rule reload before the session window
+    except Exception as e:  # noqa: BLE001
+        notes.append(t("note_rules_check_failed", err=e))
+    sid = new_session_id(simulate)
+    sdir = os.path.join(SESSION_DIR, sid)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    start = time.time()
+    meta = {"id": sid, "start": start, "simulate": simulate, "notes": notes,
+            "health": audit_health(), "eac_bin": conf["EAC_BIN"], "eac_hash": eac_hash(conf)}
+    try:
+        write_json(os.path.join(sdir, "pre.json"), integrity_snapshot(conf))
+    except Exception as e:  # noqa: BLE001
+        meta["notes"].append(t("note_snapshot_failed", err=e))
+    write_json(os.path.join(sdir, "meta.json"), meta)
+    write_json(os.path.join(RUN_DIR, "pending.json"), {"id": sid, "dir": sdir, "start": start},
+               0o644)
+    cleanup_old(conf)
+    return sid
+
+
+def load_or_create_session(conf, simulate):
+    pend_path = os.path.join(RUN_DIR, "pending.json")
+    pend = read_json(pend_path)
+    try:
+        os.remove(pend_path)
+    except OSError:
+        pass
+    if pend and os.path.isdir(pend.get("dir", "")) and \
+            (simulate or time.time() - pend.get("start", 0) < 300):
+        meta = read_json(os.path.join(pend["dir"], "meta.json"))
+        if meta:
+            return meta, pend["dir"]
+    sid = new_session_id(simulate)
+    sdir = os.path.join(SESSION_DIR, sid)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    start = (eac_start_time(conf) or time.time()) - 2
+    meta = {"id": sid, "start": start, "simulate": simulate, "late": True,
+            "notes": [t("note_late")], "health": audit_health(), "eac_bin": conf["EAC_BIN"],
+            "eac_hash": eac_hash(conf)}
+    try:
+        write_json(os.path.join(sdir, "pre.json"), integrity_snapshot(conf))
+    except Exception as e:  # noqa: BLE001
+        meta["notes"].append(t("note_snapshot_failed", err=e))
+    write_json(os.path.join(sdir, "meta.json"), meta)
+    return meta, sdir
+
+
+def cmd_run(simulate=False, duration=None):
+    conf = load_conf()
+    set_language(conf.get("LANGUAGE"))
+    ensure_dirs(conf)
+    meta, sdir = load_or_create_session(conf, simulate)
+    active = os.path.join(RUN_DIR, "active")
+    with open(active, "w", encoding="utf-8") as f:
+        f.write(f"{meta['id']} {int(meta['start'])}\n")
+    os.chmod(active, 0o644)
+    cgroup_rel = None if simulate else eac_cgroup(conf)
+    modules_before = loaded_modules()
+    nft_status = (False, "simulation") if simulate else nft_setup(cgroup_rel)
+    if nft_status[0]:
+        meta["monitor_modules"] = monitor_modules(modules_before, loaded_modules())
+    sampler = Sampler(conf, cgroup_rel, make_game_re(conf), meta.get("health"), meta["start"])
+    stop = [False]
+
+    def handler(signum, frame):
+        stop[0] = True
+
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+    interval = max(2, to_int(conf.get("SAMPLE_INTERVAL")) or 5)
+    t_begin = time.time()
+    next_slow = 0.0
+    while not stop[0]:
+        now = time.time()
+        sampler.fast()
+        if now >= next_slow:
+            sampler.tick()
+            next_slow = now + interval
+        if duration and time.time() - t_begin >= duration:
+            break
+        if not simulate and time.time() - t_begin > 10 and not eac_active(conf):
+            break
+        slept = 0.0
+        while slept < 1.0 and not stop[0]:
+            time.sleep(0.25)
+            slept += 0.25
+    try:
+        finalize(conf, meta, sdir, sampler, nft_status, interval)
+    except Exception:  # noqa: BLE001 — the user must learn about it anyway
+        tb = traceback.format_exc()
+        if nft_status[0]:
+            sh(["nft", "delete", "table", "inet", NFT_TABLE])
+        summary = (f"VERDICT=incomplete\nCRITICAL=0\nNOTABLE=0\nTITLE={t('sm_error_title')}\n"
+                   f"BODY={t('sm_error_body')}\nID={meta['id']}\nLANG={LANG}\n")
+        write_report(conf, meta["id"], t("rep_error") + "\n\n" + tb, summary)
+    finally:
+        try:
+            os.remove(active)
+        except OSError:
+            pass
+
+
+def journal_lines(conf, start, end):
+    rc, out, _ = sh(["journalctl", "-u", conf["EAC_UNIT"], "-q", "--no-pager", "-o", "short-iso",
+                     "--since", f"@{int(start) - 2}", "--until", f"@{int(end) + 2}"], timeout=30)
+    return [clean(x) for x in (out.splitlines() if rc == 0 else [])][-150:]
+
+
+def net_log_lines(start, end):
+    rc, out, _ = sh(["journalctl", "-k", "-q", "--no-pager", "-o", "short-iso",
+                     "--since", f"@{int(start) - 2}", "--until", f"@{int(end) + 2}"], timeout=30)
+    return parse_net_log(out)
+
+
+def eac_hash_history(meta):
+    path = os.path.join(STATE_DIR, "eac-binary.json")
+    hist = read_json(path) or {}
+    cur = meta.get("eac_hash")
+    note, changed = None, False
+    if cur and not meta.get("simulate"):
+        old = hist.get("sha256")
+        if old and old != cur:
+            changed = True
+            note = t("hash_changed", old=old[:16])
+        elif old:
+            note = t("hash_same", since=hist.get("first_seen", "?"))
+        else:
+            note = t("hash_first")
+        if not old or old != cur:
+            hist = {"sha256": cur, "path": meta.get("eac_bin"), "first_seen": fmt_ts(meta["start"])}
+        hist["last_seen"] = fmt_ts(meta["start"])
+        try:
+            write_json(path, hist)
+        except OSError:
+            pass
+    return note, changed
+
+
+def finalize(conf, meta, sdir, sampler, nft_status, interval):
+    meta["end"] = end = time.time()
+    extra = {"nft_status": nft_status, "interval": interval, "notes": [], "sampler": sampler}
+    if nft_status[0]:
+        extra["nft"] = nft_collect()
+    pre = read_json(os.path.join(sdir, "pre.json")) or {}
+    extra["integ_changes"], extra["integ_state"] = [], []
+    if not pre:
+        extra["notes"].append(t("note_no_pre"))
+    else:
+        try:
+            extra["integ_changes"], extra["integ_state"] = integrity_diff(
+                pre, integrity_snapshot(conf), meta.get("monitor_modules", []))
+        except Exception as e:  # noqa: BLE001
+            extra["notes"].append(t("note_integrity_failed", err=e))
+    post_h = audit_health()
+    if shutil.which("bpftool") and not meta.get("simulate"):
+        post_snap = bpftool_snapshot(t("b_after_stop"))
+        progs_after = bpf_session_progs([post_snap], meta["start"], set())
+        extra["bpf_leftover"] = [p for p in progs_after
+                                 if p["type"] not in ("cgroup_device", "cgroup_skb")]
+        extra["bpf_snaps_post"] = [post_snap]
+    time.sleep(1.5)   # let auditd write the last events
+    evs = collect_events(meta["start"], end)
+    extra["journal"] = journal_lines(conf, meta["start"], end) if not meta.get("simulate") else []
+    extra["net_log"] = net_log_lines(meta["start"], end) if nft_status[0] else []
+    extra["eac_hash_note"], extra["eac_hash_changed"] = eac_hash_history(meta)
+    report, summary, _, _ = render_session(conf, meta, evs, sampler, extra, post_h)
+    write_report(conf, meta["id"], report, summary)
+    shutil.rmtree(sdir, ignore_errors=True)
+
+
+def write_report(conf, sid, report, summary):
+    _, _, _, gid = user_info(conf)
+    d = os.path.join(REPORT_DIR, sid)
+    os.makedirs(d, exist_ok=True)
+    root = os.geteuid() == 0
+    if root:
+        os.chown(d, 0, gid)
+    os.chmod(d, 0o2770)
+    for name, content in (("report.txt", report), ("summary", summary)):
+        tmp = os.path.join(d, f".{name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        if root:
+            os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o660)
+        os.replace(tmp, os.path.join(d, name))   # summary last = report complete
+
+
+# ===================================================================== commands
+def cmd_simulate(secs):
+    sid = cmd_pre(simulate=True)
+    print(t("sim_start", id=sid, secs=secs))
+    cmd_run(simulate=True, duration=secs)
+    print(t("sim_done", path=os.path.join(REPORT_DIR, sid)))
+
+
+def list_reports():
+    out = []
+    for summ in glob.glob(os.path.join(REPORT_DIR, "*", "summary")):
+        d = os.path.dirname(summ)
+        kv = {}
+        for line in (read_text(summ, 8192) or "").splitlines():
+            k, _, v = line.partition("=")
+            kv[k] = v
+        out.append((os.path.basename(d), kv, d))
+    return sorted(out)
+
+
+def find_report(ident):
+    reps = list_reports()
+    if not reps:
+        return None
+    if not ident or ident == "latest":
+        return reps[-1]
+    for r in reps:
+        if r[0] == ident:
+            return r
+    return None
+
+
+def cmd_reports():
+    reps = list_reports()
+    if not reps:
+        print(t("no_reports"))
+        return 0
+    for sid, kv, _ in reps:
+        print(f"{sid}  {kv.get('TITLE', '')}")
+    return 0
+
+
+def cmd_show(ident):
+    r = find_report(ident)
+    if not r:
+        print(t("report_not_found", id=ident or "latest"))
+        return 1
+    sys.stdout.write(read_text(os.path.join(r[2], "report.txt"), 50 * 1024 * 1024) or "")
+    sys.stdout.write("\n")
+    return 0
+
+
+def cmd_save(ident, dest):
+    r = find_report(ident)
+    if not r:
+        print(t("report_not_found", id=ident or "latest"))
+        return 1
+    if not dest:
+        rc, out, _ = sh(["xdg-user-dir", "DOWNLOAD"])
+        dest = out.strip() if rc == 0 and out.strip() else os.path.expanduser("~/Downloads")
+    os.makedirs(dest, exist_ok=True)
+    path = os.path.join(dest, t("report_filename", id=r[0]))
+    shutil.copyfile(os.path.join(r[2], "report.txt"), path)
+    print(t("saved_to", path=path))
+    return 0
+
+
+def cmd_status():
+    conf = load_conf()
+    ok_ = lambda b: "✓" if b else "✗"   # noqa: E731
+    print(f"EAC Monitor {VERSION}")
+    rc, out, _ = sh(["systemctl", "is-active", "auditd"])
+    print(f" {ok_(out.strip() == 'active')} " + t("st_auditd", state=out.strip() or "?"))
+    h = audit_health()
+    exp = expected_rule_count()
+    print(f" {ok_(h.get('rules') == exp and exp > 0)} " +
+          t("st_rules", loaded=h.get("rules"), expected=exp))
+    state = t(f"st_audit_{h.get('enabled')}") if h.get("enabled") in (0, 1, 2) else "?"
+    print(f" {ok_(h.get('enabled') in (1, 2))} " +
+          t("st_audit", state=state, lost=h.get("lost"), buf=h.get("backlog_limit")))
+    print("   " + t("st_lockcfg", v=conf.get("LOCK_AUDIT", "no")))
+    for unit in ("eacm-pre.service", "eacm-session.service"):
+        rc, out, _ = sh(["systemctl", "is-enabled", unit])
+        print(f" {ok_(out.strip() == 'enabled')} " +
+              t("st_unit", unit=unit, state=out.strip() or t("st_missing")))
+    has_nft = bool(shutil.which("nft"))
+    print(f" {ok_(has_nft)} " + t("st_nft", state=t("st_available" if has_nft else "st_unavailable")))
+    rc, _, _ = sh(["bpftool", "version"])
+    print(f" {ok_(rc == 0)} " + t("st_bpftool", state=t("st_available" if rc == 0 else
+                                                       "st_unavailable"),
+                                   v=conf.get("BPF_SNAPSHOT")))
+    eac_ok = os.path.exists(conf["EAC_BIN"])
+    print(f" {ok_(eac_ok)} " + t("st_eac_bin", path=conf["EAC_BIN"]) +
+          ("" if eac_ok else t("st_eac_missing")))
+    rc, out, _ = sh(["systemctl", "is-active", conf["EAC_UNIT"]])
+    print("   " + t("st_eac_unit", state=out.strip() or "?"))
+    act = read_text(os.path.join(RUN_DIR, "active"))
+    print("   " + t("st_active", v=act.split()[0] if act else t("st_no")))
+    print("   " + t("st_pending", n=len(list_reports())))
+    print("   " + t("st_user", user=conf.get("USER") or "?"))
+    print("   " + t("st_lang", lang=LANG))
+    return 0
+
+
+def cmd_lock(arg):
+    """The lock is applied at the start of every EAC session, AFTER the rules were reloaded for
+    the current mounts — so it covers /run/user/<uid> and the like too."""
+    conf = load_conf()
+    if arg == "on":
+        save_conf_value("LOCK_AUDIT", "yes")
+        conf["LOCK_AUDIT"] = "yes"
+        notes = []
+        refresh_rules(conf, notes)
+        for n in notes:
+            print(n)
+        if audit_health().get("enabled") == 2:
+            print(t("lock_on_ok"))
+            return 0
+        print(t("lock_on_fail"))
+        return 1
+    if arg == "off":
+        save_conf_value("LOCK_AUDIT", "no")
+        if os.path.exists(LOCK_RULES_FILE):
+            os.remove(LOCK_RULES_FILE)
+            sh(["augenrules"], timeout=60)
+        locked = audit_health().get("enabled") == 2
+        print(t("lock_off") + (t("lock_off_locked") if locked else ""))
+        return 0
+    print(t("lock_usage"))
+    return 2
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    conf = load_conf()
+    set_language(conf.get("LANGUAGE"))
+    cmd = args[0] if args else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(t("help", version=VERSION))
+        return 0
+    if cmd in ("-V", "--version", "version"):
+        print(f"eac-monitor {VERSION}")
+        return 0
+    if cmd == "reports":
+        return cmd_reports()
+    if cmd == "show":
+        return cmd_show(args[1] if len(args) > 1 else None)
+    if cmd == "save":
+        return cmd_save(args[1] if len(args) > 1 else None, args[2] if len(args) > 2 else None)
+    if cmd == "gen-rules":
+        if "--install" in args:
+            require_root()
+            ok, msg = install_rules(conf)
+            print(msg)
+            return 0 if ok else 1
+        sys.stdout.write(gen_rules(conf))
+        return 0
+    if cmd == "status":
+        return cmd_status()
+    require_root()
+    if cmd == "pre":
+        try:
+            cmd_pre()
+        except Exception:  # noqa: BLE001 — never block EAC from starting
+            traceback.print_exc()
+        return 0
+    if cmd == "run":
+        cmd_run()
+        return 0
+    if cmd == "simulate":
+        secs = to_int(args[1]) if len(args) > 1 else 20
+        cmd_simulate(max(5, secs or 20))
+        return 0
+    if cmd == "lock":
+        return cmd_lock(args[1] if len(args) > 1 else "")
+    print(t("help", version=VERSION))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,14 @@
+# build output (published by the release workflow, not committed)
+dist/
+# python
+__pycache__/
+*.pyc
+.venv/
+# editors
+*.swp
+*~
+.idea/
+.vscode/
+# never commit real reports: they describe your machine
+eac-report-*.txt
+eac-raport-*.txt
