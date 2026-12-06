@@ -105,9 +105,9 @@ def _meta(name, created):
 def update_states():
     """Epic state before and after (Fortnite and EAC updated)."""
     fn = "/home/alice/EpicGames/Fortnite"
-    old = {"fortnite": {fn: {"version": "Release-33.10-CL-48123456", "fp": "1"}},
+    old = {"fortnite": {fn: {"version": "Release-33.10 (CL 48123456)", "fp": "1"}},
            "eac": {"/usr/local/bin/easyanticheat_eos": "1"}}
-    new = {"fortnite": {fn: {"version": "Release-33.11-CL-48555555", "fp": "2"}},
+    new = {"fortnite": {fn: {"version": "Release-44.00 (CL 61084164)", "fp": "2"}},
            "eac": {"/usr/local/bin/easyanticheat_eos": "2"}}
     return old, new
 
@@ -350,7 +350,7 @@ class ReportTest(unittest.TestCase):
         try:
             normal = render_sample(update_fixture, "en")
             self.assertIn("VERDICT: ✅", normal)
-            self.assertIn("Fortnite Release-33.10-CL-48123456 → Release-33.11-CL-48555555", normal)
+            self.assertIn("Fortnite Release-33.10 (CL 48123456) → Release-44.00 (CL 61084164)", normal)
             self.assertIn("Files changed by package updates: 7 in 2 package(s)", normal)
             alert = render_sample(alert_fixture, "en")
             self.assertIn("CRITICAL CHANGES", alert)
@@ -378,6 +378,12 @@ class EpicStateTest(unittest.TestCase):
         p = os.path.join(_TMP, "pe", "FortniteClient-Win64-Shipping.exe")
         make_pe(p, "++Fortnite+Release-33.10-CL-48123456")
         self.assertEqual(m.pe_version(p), "++Fortnite+Release-33.10-CL-48123456")
+        make_pe(p, "6.0.0-61084164+++Fortnite+Release-44.00")
+        self.assertEqual(m.pe_version(p), "6.0.0-61084164+++Fortnite+Release-44.00")
+        self.assertEqual(m.fortnite_label("6.0.0-61084164+++Fortnite+Release-44.00"),
+                         "Release-44.00 (CL 61084164)")
+        self.assertEqual(m.fortnite_label("++Fortnite+Release-33.10-CL-48123456"),
+                         "Release-33.10 (CL 48123456)")
         with open(os.path.join(_TMP, "notpe"), "wb") as f:
             f.write(b"hello" * 100)
         self.assertIsNone(m.pe_version(os.path.join(_TMP, "notpe")))
@@ -392,7 +398,7 @@ class EpicStateTest(unittest.TestCase):
         found = m.discover_fortnite(conf)
         self.assertEqual(len(found), 1)
         info = m.fortnite_info(found[0], {})
-        self.assertEqual(info["version"], "Release-1.0-CL-1")
+        self.assertEqual(info["version"], "Release-1.0 (CL 1)")
 
     def test_epic_packages_from_dpkg_status(self):
         status = os.path.join(_TMP, "dpkg-status")

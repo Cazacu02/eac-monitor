@@ -7,7 +7,7 @@
  Verificarea 20261208-193055-update
 ════════════════════════════════════════════════════════════════════════
 Motiv:     actualizare Epic Games / Fortnite
-           Fortnite Release-33.10-CL-48123456 → Release-33.11-CL-48555555
+           Fortnite Release-33.10 (CL 48123456) → Release-44.00 (CL 61084164)
            binar Easy Anti-Cheat actualizat: /usr/local/bin/easyanticheat_eos
 Înainte:   20261208-180412-auto-baseline  (2026-12-08 18:04:12, kernel 6.8.0-90-generic)
 După:      20261208-193055-auto-update  (2026-12-08 19:30:55, kernel 6.8.0-90-generic)

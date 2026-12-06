@@ -29,7 +29,6 @@ import shlex
 import shutil
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import time
@@ -859,8 +858,6 @@ NFT_MODULES = {"nf_tables", "nfnetlink", "nft_counter", "nft_limit", "nft_log", 
 SKIP_DIRS = {"drive_c", "dosdevices", "node_modules", "pfx", "compatdata", "shadercache"}
 FORTNITE_EXE = ("FortniteGame", "Binaries", "Win64", "FortniteClient-Win64-Shipping.exe")
 FORTNITE_GLOBS = ("/mnt/*/Games", "/mnt/*/Epic*", "/media/*/*/Games", "/opt/Epic*", "/opt/epic*")
-FORTNITE_VER_RE = re.compile(r"\+\+Fortnite\+Release-[0-9.]+-CL-[0-9]+")
-PRODUCT_VER_RE = re.compile(r"ProductVersion\x00+([^\x00]{1,100})\x00")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CAT_ORDER = ["cat_boot", "cat_ebpf", "cat_modules", "cat_privileged", "cat_network", "cat_services",
              "cat_processes", "cat_packages", "cat_files"]
@@ -2369,41 +2366,41 @@ def load_history():
 
 # ===================================================================== Epic / Fortnite state
 def pe_version(path):
-    """Version string from a Windows .exe's resources; reads only the .rsrc section."""
+    """Version string of a Windows .exe (its ProductVersion). Fortnite builds have used
+    '++Fortnite+Release-33.10-CL-48123456' and '6.0.0-61084164+++Fortnite+Release-44.00'.
+    The file is scanned in chunks for the UTF-16 key, so it works wherever the linker put it."""
+    key = "ProductVersion".encode("utf-16-le")
     try:
         with open(path, "rb") as f:
-            mz = f.read(64)
-            if len(mz) < 64 or mz[:2] != b"MZ":
+            if f.read(2) != b"MZ":
                 return None
-            pe, = struct.unpack_from("<I", mz, 0x3C)
-            f.seek(pe)
-            hdr = f.read(24)
-            if hdr[:4] != b"PE\0\0":
-                return None
-            nsec, = struct.unpack_from("<H", hdr, 6)
-            optsize, = struct.unpack_from("<H", hdr, 20)
-            f.seek(pe + 24 + optsize)
-            table = f.read(40 * min(nsec, 96))
-            data = None
-            for i in range(len(table) // 40):
-                if table[i * 40:i * 40 + 8].rstrip(b"\0") == b".rsrc":
-                    size, ptr = struct.unpack_from("<II", table, i * 40 + 16)
-                    f.seek(ptr)
-                    data = f.read(min(size, 32 << 20))
-                    break
-    except (OSError, struct.error):
+            f.seek(0)
+            tail = b""
+            while True:
+                chunk = f.read(8 << 20)
+                if not chunk:
+                    return None
+                buf = tail + chunk
+                i = buf.find(key)
+                while i != -1:
+                    raw = buf[i + len(key):i + len(key) + 400]
+                    text = raw[:len(raw) // 2 * 2].decode("utf-16-le", "ignore").lstrip("\x00")
+                    value = text.split("\x00", 1)[0].strip()
+                    if 0 < len(value) < 120 and any(c.isdigit() for c in value):
+                        return value
+                    i = buf.find(key, i + 1)
+                tail = buf[-1024:]
+    except OSError:
         return None
-    if not data:
-        return None
-    for off in (0, 1):
-        text = data[off:off + (len(data) - off) // 2 * 2].decode("utf-16-le", "ignore")
-        m = FORTNITE_VER_RE.search(text)
-        if m:
-            return m.group(0)
-        m = PRODUCT_VER_RE.search(text)
-        if m and m.group(1).strip():
-            return m.group(1).strip()
-    return None
+
+
+def fortnite_label(v):
+    """'6.0.0-61084164+++Fortnite+Release-44.00' -> 'Release-44.00 (CL 61084164)'."""
+    rel = re.search(r"Release-([0-9][0-9.]*)", v or "")
+    if not rel:
+        return v or ""
+    cl = re.search(r"CL-(\d+)", v) or re.search(r"-(\d{6,})\+", v)
+    return f"Release-{rel.group(1).rstrip('.')}" + (f" (CL {cl.group(1)})" if cl else "")
 
 
 def _find_named(root, name, max_depth):
@@ -2458,11 +2455,12 @@ def fortnite_info(inst, vercache):
     fp = fingerprint(exe)
     ver = None
     if fp:
-        ver = vercache.get(fp)
+        ck = "v2:" + fp                      # bump when the version parser changes
+        ver = vercache.get(ck)
         if ver is None:
             ver = pe_version(exe) or ""
-            vercache[fp] = ver
-    label = ver.replace("++Fortnite+", "") if ver else ("" if fp else "-")
+            vercache[ck] = ver
+    label = fortnite_label(ver) if ver else ("" if fp else "-")
     return {"version": label, "fp": f"{fp or 'no-exe'}|{dir_fingerprint(os.path.join(inst, '.egstore'))}"}
 
 
@@ -2597,7 +2595,7 @@ def proton_runtimes():
     for pw in human_users():
         for d in glob.glob(os.path.join(glob.escape(pw.pw_dir), ".local/share/com.epicgames.*/compat/runtime")):
             try:
-                res[d] = ", ".join(sorted(os.listdir(d)))
+                res[d] = ", ".join(sorted(e.name for e in os.scandir(d) if e.is_dir()))
             except OSError:
                 pass
     return res
@@ -2625,7 +2623,7 @@ def epic_state(conf, st):
     eac = conf.get("EAC_BIN") or DEFAULT_CONF["EAC_BIN"]
     if fingerprint(eac):
         state["eac"][eac] = fingerprint(eac)
-    live = {v["fp"].split("|")[0] for v in state["fortnite"].values()}
+    live = {"v2:" + v["fp"].split("|")[0] for v in state["fortnite"].values()}
     for k in list(vercache):
         if k not in live:
             del vercache[k]
