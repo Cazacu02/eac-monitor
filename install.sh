@@ -12,7 +12,8 @@
 set -uo pipefail
 VERSION="1.1.0"
 # shellcheck disable=SC2034  # used by extract_files in a git checkout
-FILES=(eac-monitor eac-monitor-notify eac-monitor-uninstall eacm-pre.service eacm-session.service)
+FILES=(eac-monitor eac-monitor-notify eac-monitor-uninstall eacm-pre.service eacm-session.service
+       eac-snapshot eacm-updates.service eacm-updates.timer)
 
 # >>> FILES — tools/build-installer.sh replaces this block in the single-file release
 extract_files() {
@@ -57,6 +58,7 @@ declare -A EN=(
     [s2]="2/7 Older versions"
     [old_ok]="removed the files of an older prototype (eac-watch / eac-report)"
     [old_none]="nothing to clean up"
+    [preview_ok]="removed the stand-alone eac-snapshot preview (its automatic mode is now part of EAC Monitor)"
     [s3]="3/7 The monitor"
     [conf_kept]="existing configuration kept and completed (/etc/eac-monitor.conf)"
     [conf_new]="new configuration: /etc/eac-monitor.conf"
@@ -64,15 +66,18 @@ declare -A EN=(
     [audit_logs]="audit log: up to 8 × 50 MB, rotated automatically (original: %s)"
     [audit_off]="kernel auditing is disabled — on some distributions you must add audit=1 to the kernel command line"
     [rules]="audit rules: %s"
-    [s5]="5/7 systemd services (start automatically together with EAC)"
+    [s5]="5/7 systemd services (start automatically together with EAC) and update checks"
     [units_ok]="bound to easyanticheat_eos.service"
     [units_fail]="binding to easyanticheat_eos.service failed — check: systemctl status eacm-session"
     [no_eac]="EAC is not installed yet (%s not found). The monitor will start working automatically once you install the game and EAC."
+    [updates_ok]="update checks: every 5 minutes it looks for Epic / Fortnite / EAC changes and compares the system when they change (eacm-updates.timer)"
+    [updates_off]="update checks are off (UPDATE_CHECK=\"no\" in /etc/eac-monitor.conf)"
+    [updates_fail]="the update check timer could not be enabled — check: systemctl status eacm-updates.timer"
     [s6]="6/7 Notifications in your desktop session"
     [notify_ok]="notifications are running now and start automatically at every login"
     [notify_later]="notifications will start at your next login"
     [s7]="7/7 Check"
-    [finished]="Done. The monitor starts by itself every time EAC starts.\n\n Test it (no game needed), takes ~25 s:\n     sudo eac-monitor simulate 20\n You should get \"🧪 Test: monitoring started\", then the report.\n\n Other commands:\n     eac-monitor status               monitoring status\n     eac-monitor reports | show       list / print reports\n     sudo eac-monitor lock on         lock the audit rules during every EAC session:\n                                      not even root (so not EAC) can remove them\n                                      until reboot — recommended once everything\n                                      has worked for a few days\n     sudo eac-monitor-uninstall       complete removal"
+    [finished]="Done. The monitor starts by itself every time EAC starts.\n\n Test it (no game needed), takes ~25 s:\n     sudo eac-monitor simulate 20\n You should get \"🧪 Test: monitoring started\", then the report.\n\n Other commands:\n     eac-monitor status               monitoring status\n     eac-monitor reports | show       list / print reports\n     sudo eac-snapshot status         update checks: what Epic / Fortnite updates changed\n     sudo eac-monitor lock on         lock the audit rules during every EAC session:\n                                      not even root (so not EAC) can remove them\n                                      until reboot — recommended once everything\n                                      has worked for a few days\n     sudo eac-monitor-uninstall       complete removal"
     [uninstall_missing]="EAC Monitor is not installed."
 )
 declare -A RO=(
@@ -92,6 +97,7 @@ declare -A RO=(
     [s2]="2/7 Versiuni mai vechi"
     [old_ok]="am scos fișierele unui prototip mai vechi (eac-watch / eac-report)"
     [old_none]="nimic de curățat"
+    [preview_ok]="am scos versiunea de probă eac-snapshot (modul ei automat face acum parte din EAC Monitor)"
     [s3]="3/7 Monitorul"
     [conf_kept]="configurarea existentă a fost păstrată și completată (/etc/eac-monitor.conf)"
     [conf_new]="configurare nouă: /etc/eac-monitor.conf"
@@ -99,15 +105,18 @@ declare -A RO=(
     [audit_logs]="jurnal audit: până la 8 × 50 MB, rotit automat (originalul: %s)"
     [audit_off]="auditul kernelului e dezactivat — pe unele distribuții trebuie adăugat audit=1 în linia de comandă a kernelului"
     [rules]="reguli audit: %s"
-    [s5]="5/7 Servicii systemd (pornesc automat odată cu EAC)"
+    [s5]="5/7 Servicii systemd (pornesc automat odată cu EAC) și verificările la actualizări"
     [units_ok]="legate de easyanticheat_eos.service"
     [units_fail]="legarea de easyanticheat_eos.service nu a reușit — verifică: systemctl status eacm-session"
     [no_eac]="EAC nu e încă instalat (%s lipsește). Monitorul va funcționa automat după ce instalezi jocul și EAC."
+    [updates_ok]="verificări la actualizări: la fiecare 5 minute caută schimbări la Epic / Fortnite / EAC și compară sistemul când apar (eacm-updates.timer)"
+    [updates_off]="verificările la actualizări sunt oprite (UPDATE_CHECK=\"no\" în /etc/eac-monitor.conf)"
+    [updates_fail]="timer-ul verificărilor la actualizări nu a putut fi pornit — verifică: systemctl status eacm-updates.timer"
     [s6]="6/7 Notificări în sesiunea ta"
     [notify_ok]="notificările rulează acum și pornesc automat la fiecare logare"
     [notify_later]="notificările vor porni la următoarea logare"
     [s7]="7/7 Verificare"
-    [finished]="Gata. Monitorul pornește singur de fiecare dată când pornește EAC.\n\n Test (fără joc), durează ~25 s:\n     sudo eac-monitor simulate 20\n Ar trebui să primești \"🧪 Test: a pornit monitorizarea\", apoi raportul.\n\n Alte comenzi:\n     eac-monitor status               starea monitorizării\n     eac-monitor reports | show       listează / afișează rapoartele\n     sudo eac-monitor lock on         blochează regulile audit în fiecare sesiune EAC:\n                                      nici root (deci nici EAC) nu le mai poate scoate\n                                      până la reboot — recomandat după câteva zile\n                                      în care totul merge bine\n     sudo eac-monitor-uninstall       dezinstalare completă"
+    [finished]="Gata. Monitorul pornește singur de fiecare dată când pornește EAC.\n\n Test (fără joc), durează ~25 s:\n     sudo eac-monitor simulate 20\n Ar trebui să primești \"🧪 Test: a pornit monitorizarea\", apoi raportul.\n\n Alte comenzi:\n     eac-monitor status               starea monitorizării\n     eac-monitor reports | show       listează / afișează rapoartele\n     sudo eac-snapshot status         verificări la actualizări: ce au schimbat update-urile Epic / Fortnite\n     sudo eac-monitor lock on         blochează regulile audit în fiecare sesiune EAC:\n                                      nici root (deci nici EAC) nu le mai poate scoate\n                                      până la reboot — recomandat după câteva zile\n                                      în care totul merge bine\n     sudo eac-monitor-uninstall       dezinstalare completă"
     [uninstall_missing]="EAC Monitor nu este instalat."
 )
 msg() {
@@ -194,6 +203,7 @@ if bpftool version >/dev/null 2>&1; then ok bpf_ok; else warn bpf_missing "$BPF_
 
 # ---------------------------------------------------------------- 2. old versions
 step s2
+cleaned=0
 # only the author's pre-1.0 prototype used these names; nothing is touched otherwise
 if [ -e /usr/local/sbin/eac-report.sh ] || [ -e /etc/sudoers.d/eac-report ] \
    || [ -e "$USER_HOME/.local/bin/eac-watch.sh" ]; then
@@ -201,14 +211,28 @@ if [ -e /usr/local/sbin/eac-report.sh ] || [ -e /etc/sudoers.d/eac-report ] \
     rm -f "$USER_HOME/.local/bin/eac-watch.sh" "$USER_HOME/.config/autostart/eac-watch.desktop"
     rm -f /etc/audit/rules.d/eac.rules /etc/sudoers.d/eac-report /usr/local/sbin/eac-report.sh
     ok old_ok
-else
-    ok old_none
+    cleaned=1
 fi
+# the stand-alone eac-snapshot preview, before its automatic mode became part of EAC Monitor
+if [ -e /etc/systemd/system/eac-snapshot-auto.timer ] || [ -d /etc/eac-monitor ] \
+   || [ -e /var/lib/eac-monitor/auto-state.json ]; then
+    systemctl disable --now eac-snapshot-auto.timer eac-snapshot-auto.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/eac-snapshot-auto.timer /etc/systemd/system/eac-snapshot-auto.service
+    if [ -d /etc/eac-monitor ]; then rm -rf /etc/eac-monitor; fi
+    # its reports were loose .txt files; EAC Monitor's reports are folders and are not touched
+    rm -f /var/lib/eac-monitor/auto-state.json /var/lib/eac-monitor/auto.lock \
+          /var/lib/eac-monitor/reports/index.json /var/lib/eac-monitor/reports/*.txt
+    systemctl daemon-reload 2>/dev/null || true
+    ok preview_ok
+    cleaned=1
+fi
+[ "$cleaned" -eq 1 ] || ok old_none
 
 # ---------------------------------------------------------------- 3. monitor
 step s3
 install -m 755 -o root -g root "$TMP/eac-monitor" /usr/local/sbin/eac-monitor
 install -m 755 -o root -g root "$TMP/eac-monitor-uninstall" /usr/local/sbin/eac-monitor-uninstall
+install -m 755 -o root -g root "$TMP/eac-snapshot" /usr/local/sbin/eac-snapshot
 CONF=/etc/eac-monitor.conf
 if [ -f "$CONF" ]; then
     sed -i -E "s|^USER=.*|USER=\"$TARGET_USER\"|" "$CONF"
@@ -219,6 +243,13 @@ if [ -f "$CONF" ]; then
     add_key RETENTION_DAYS "# days to keep reports that were not downloaded" 3
     add_key EXTRA_GAME_PATHS "# extra paths treated as game files (separated by :)" ""
     add_key LOCK_AUDIT "# lock the audit rules at every EAC start (sudo eac-monitor lock on)" no
+    add_key UPDATE_CHECK "# compare the system when Epic / Fortnite / EAC change (eac-snapshot)" yes
+    add_key UPDATE_NOTIFY "# notifications for update checks: updates, attention, all or off" updates
+    add_key FORTNITE_DIRS "# Fortnite folders, if not found automatically (separated by :)" ""
+    add_key LAUNCHER_PATHS "# Epic Games Launcher files, if not found automatically (separated by :)" ""
+    add_key UPDATE_STABLE_MINUTES "# wait until nothing changed for this long before comparing" 10
+    add_key UPDATE_REFRESH_HOURS "# compare at least this often even if nothing Epic changed" 12
+    add_key SNAPSHOT_KEEP "# automatic snapshots to keep" 12
     ok conf_kept
 else
     cat > "$CONF" <<EOF
@@ -242,6 +273,21 @@ EXTRA_GAME_PATHS=""
 # Lock the audit rules at every EAC start (not even root can change them until reboot).
 # Enable with: sudo eac-monitor lock on
 LOCK_AUDIT="no"
+# Update checks (eac-snapshot): when Epic Games, Fortnite or EAC change, after every Fortnite
+# session and every UPDATE_REFRESH_HOURS, compare the whole system with the previous snapshot.
+UPDATE_CHECK="yes"
+# Notifications: updates (every Epic/Fortnite update + Epic/EAC critical changes), attention
+# (only critical changes), all (also critical changes not related to Epic) or off
+UPDATE_NOTIFY="updates"
+# Fortnite folders and Epic Games Launcher files, if not found automatically (separated by :)
+FORTNITE_DIRS=""
+LAUNCHER_PATHS=""
+# After a change, wait until nothing changed for this many minutes (lets downloads finish)
+UPDATE_STABLE_MINUTES="10"
+# Compare at least this often (hours), even if nothing Epic changed
+UPDATE_REFRESH_HOURS="12"
+# Automatic snapshots to keep (each is a few MB)
+SNAPSHOT_KEEP="12"
 EOF
     chmod 644 "$CONF"
     ok conf_new
@@ -249,6 +295,7 @@ fi
 install -d -m 755 /var/lib/eac-monitor
 install -d -m 700 /var/lib/eac-monitor/sessions
 install -d -m 2770 -o root -g "$USER_GID" /var/lib/eac-monitor/reports
+install -d -m 700 /var/lib/eac-monitor/snapshots /var/lib/eac-monitor/updates
 rm -f /var/lib/eac-monitor/rules-state.json    # force a rule reload at the next session
 
 # ---------------------------------------------------------------- 4. auditd
@@ -283,6 +330,8 @@ fi
 step s5
 install -m 644 "$TMP/eacm-pre.service" /etc/systemd/system/eacm-pre.service
 install -m 644 "$TMP/eacm-session.service" /etc/systemd/system/eacm-session.service
+install -m 644 "$TMP/eacm-updates.service" /etc/systemd/system/eacm-updates.service
+install -m 644 "$TMP/eacm-updates.timer" /etc/systemd/system/eacm-updates.timer
 systemctl daemon-reload 2>/dev/null
 systemctl enable eacm-pre.service eacm-session.service >/dev/null 2>&1
 WANTS=/etc/systemd/system/easyanticheat_eos.service.wants
@@ -293,6 +342,16 @@ else
 fi
 EAC_BIN=$(sed -n 's/^EAC_BIN=//p' "$CONF" | tr -d "\"'")
 [ -e "${EAC_BIN:-/usr/local/bin/easyanticheat_eos}" ] || warn no_eac "${EAC_BIN:-/usr/local/bin/easyanticheat_eos}"
+UPDATE_CHECK=$(sed -n 's/^UPDATE_CHECK=//p' "$CONF" | tr -d "\"'" | tr '[:upper:]' '[:lower:]')
+case "${UPDATE_CHECK:-yes}" in
+    no|nu|0|false|off)
+        systemctl disable --now eacm-updates.timer >/dev/null 2>&1 || true
+        ok updates_off ;;
+    *)
+        # the first check runs right away and takes the baseline snapshot (idle priority)
+        if systemctl enable --now eacm-updates.timer >/dev/null 2>&1; then ok updates_ok
+        else warn updates_fail; fi ;;
+esac
 
 # ---------------------------------------------------------------- 6. notifications
 step s6

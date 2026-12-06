@@ -2,7 +2,8 @@
 
 This page is for people who want to check the design before trusting it. Everything described
 here is in [`src/eac-monitor`](../src/eac-monitor) (one Python file, standard library only),
-[`src/eac-monitor-notify`](../src/eac-monitor-notify) and the two systemd units.
+[`src/eac-monitor-notify`](../src/eac-monitor-notify), the two systemd units and, for the update
+checks, [`src/eac-snapshot`](../src/eac-snapshot).
 
 ## The pieces
 
@@ -12,6 +13,7 @@ here is in [`src/eac-monitor`](../src/eac-monitor) (one Python file, standard li
 | `eacm-session.service` → `eac-monitor run` | root, for as long as EAC runs | firewall counters, sampling, health checks; at the end: analysis and report |
 | `eac-monitor-notify` | your user, started with your desktop | notifications, the **Download report** button, the "unmonitored" warning |
 | `auditd` + `/etc/audit/rules.d/eac-monitor.rules` | kernel + root | records the system calls described below |
+| `eacm-updates.timer` → `eac-snapshot check` | root, every 5 min, idle priority | between sessions: notices Epic/Fortnite/EAC updates and compares the system ([update checks](#update-checks-eac-snapshot)) |
 
 Both units are attached to EAC's own unit. They are `WantedBy=easyanticheat_eos.service`, so
 starting EAC starts them. The pre unit is ordered `Before=` EAC. The session unit is
@@ -76,7 +78,7 @@ Most are scoped with `-F exe=<EAC binary>`, so other programs are not recorded.
 | 10 | `memfd_create`, `memfd_secret`, `userfaultfd`, `inotify`, `fanotify`, `perf_event_open`, kernel keys | EAC |
 | 11 | `bpf` (the kernel also logs eBPF program LOAD/UNLOAD records) | EAC |
 | 12 | programs started by root without a login session: how EAC's children are tracked even if they are a different binary | root, no login |
-| 13 | writes/attribute changes to the EAC binary, its unit files, the monitor and its config | anyone |
+| 13 | writes/attribute changes to the EAC binary, its unit files, the monitor, `eac-snapshot` and the config | anyone |
 | 14 | persistence and critical configuration: cron, systemd units, sudoers, PAM, shell rc files, `ld.so.preload`, udev, modprobe, package repositories, `/usr/local/bin`, `authorized_keys`, `/etc/audit` | anyone |
 | 15 | deleting, renaming or truncating the audit logs | anyone |
 
@@ -137,6 +139,96 @@ mounted file systems and the audit rules. Changes made by package managers (apt,
 pacman, flatpak…) are informational. The rest are critical, with the process that made the
 change when audit saw it.
 
+## Update checks (`eac-snapshot`)
+
+The session monitor covers the time EAC runs. `src/eac-snapshot` covers the time in between:
+what the Epic Games launcher, a Fortnite patch or an EAC update changed. It shares the
+configuration file, the report folder and the notifier with the monitor.
+
+### The 5-minute check
+
+`eacm-updates.timer` runs `eac-snapshot check` every 5 minutes (3 minutes after boot), at idle
+CPU and disk priority. The check builds a fingerprint of everything Epic and **starts no
+program**, because §12 of the audit rules records every program root starts without a login
+session:
+
+| What | How |
+|---|---|
+| Fortnite build | finds `FortniteGame` under `~/EpicGames`, `~/Games`, `/mnt/*/Games`… (or `FORTNITE_DIRS`; a folder seen twice through a bind mount counts once), reads the version from the `.rsrc` section of `FortniteClient-Win64-Shipping.exe` and fingerprints `.egstore` |
+| Launcher | `.desktop` entries named like Epic Games (their `Exec=` binary), AppImages in the usual places, `/opt/*Epic Games*`, `LAUNCHER_PATHS` |
+| Easy Anti-Cheat | `EAC_BIN`, and every unit file whose name matches Epic/EAC, with its `ExecStart` binary |
+| Packages | Epic/EAC packages, read directly from `/var/lib/dpkg/status` (only when it changed), `/var/lib/pacman/local`, flatpak and snap folders (`rpm -qa` only when the rpm database changed) |
+| Proton | the runtimes in `~/.local/share/com.epicgames.*/compat/runtime` |
+
+### When it compares
+
+1. No baseline yet: take one.
+2. The fingerprint changed: wait until it stays the same for `UPDATE_STABLE_MINUTES` (10), so a
+   download in progress is not compared half-way.
+3. The game or EAC runs (a Fortnite process, `/run/eac-monitor/active`, or processes in EAC's
+   cgroup): wait. An EAC that keeps running without the game blocks checks for at most 2 hours,
+   because an EAC that stays resident is itself worth reporting.
+4. Then: an **update** check if something Epic changed, a **session** check if the game ran
+   since the last baseline, a **periodic** check every `UPDATE_REFRESH_HOURS` (12).
+
+Each check takes a snapshot, compares it with the baseline, and the new snapshot becomes the
+baseline. Checks with nothing to report are not kept; the last `SNAPSHOT_KEEP` automatic
+snapshots are.
+
+### The snapshot
+
+| Area | Content |
+|---|---|
+| packages | deb/rpm/pacman, flatpak (system and per user), snap, rpm signing keys |
+| services | unit files and their state, running services (system and per user) with their unit file |
+| kernel | loaded modules; eBPF programs and links (`bpftool`, or `/proc/*/fdinfo` without it) |
+| network | listening TCP/UDP sockets and the processes that own them (from `/proc/net`) |
+| processes | executables running as root; anything Epic/EAC-related |
+| privileges | setuid/setgid files, file capabilities |
+| boot and kernel | Secure Boot, lockdown, LSMs, TPM, IOMMU groups, kernel command line, security sysctls |
+| files | `/etc`, systemd/udev/sysctl/modprobe folders, polkit, D-Bus policy, keyrings, cron, `/usr/local/{s,}bin`, `/root` startup files and SSH keys: SHA-256, with a copy of small text files (so the report can show a diff). `/usr`, `/opt`, `/boot`: type, mode, owner, size, mtime, ctime |
+| home folders | autostart, `systemd --user`, `environment.d`, shell startup files, `~/.ssh/authorized_keys`, `~/.local/bin`, `.desktop` files, read in a child process that runs **as that user** |
+
+Never stored: the contents of `/etc/shadow`, SSH host keys, Wi-Fi/VPN/WireGuard configurations,
+`*.key`/`*.pem` and files named like secrets or credentials (only their hash). Snapshots are in
+`/var/lib/eac-monitor/snapshots` (root, `0700`).
+
+### Classification
+
+Every changed path is looked up in the package manager once (`dpkg -S`, also under the
+merged-`/usr` name; `rpm -qf`; `pacman -Qo`):
+
+- **Routine**: files of packages that were upgraded in the same window, regenerated caches
+  (`ld.so.cache`, `modules.*`, bytecode, initramfs, `*.dpkg-old`…), package upgrades, services
+  started from packages, systemd's own eBPF programs, the modules loaded by the monitor's
+  nftables counters.
+- **Critical**: privileges, persistence, trust and boot (sudoers, polkit, PAM, `ld.so.preload`,
+  apt/dnf/pacman sources and keys, systemd units, udev, modprobe, cron, profile scripts, sysctl,
+  audit and AppArmor configuration, `/etc/hosts`, `/etc/fstab`, `/usr/local/bin`…) unless a
+  package update did it; a file in `/usr` that no package owns; a package file changed while its
+  package was not updated, or deleted while it is still installed; new setuid binaries and file
+  capabilities; eBPF programs that hook into the kernel (lsm, kprobe, tracing…); TCP ports
+  reachable from the network; changed boot or kernel security settings; new user accounts
+  (unless a package was installed); autostart entries, `systemd --user` units and SSH keys in
+  home folders; an Epic/EAC service or root process still running; and any added line with
+  `LD_PRELOAD`, `NOPASSWD`, `curl … | sh` and the like.
+- **Worth knowing**: new packages, kernel modules and services; config changes made by updates
+  (with the diff); files in `/opt` and `/usr/local`; Easy Anti-Cheat's own files
+  (`EAC_BIN`, its `.service` and `.socket`) and EAC Monitor's own files.
+
+Anything that matches Fortnite, Epic Games or EAC is tagged `[Epic/EAC]` and never summarised as
+routine.
+
+### Reports and notifications
+
+An update check always writes a report; session and periodic checks only when there is
+something critical or worth knowing. The last 50 are kept in `/var/lib/eac-monitor/updates/history`
+(`sudo eac-snapshot report`). With `UPDATE_NOTIFY=updates` (default), every update check and
+every check with an Epic-related critical change also goes to `/var/lib/eac-monitor/reports/<id>/`
+in the same format as a session report, so the notifier shows it with **Download report** and
+`eac-monitor reports/show/save` work. Every string from the system passes through the same
+`clean()` as the session reports.
+
 ## Report safety
 
 - Every string taken from audit records or `/proc` passes through `clean()`: control
@@ -154,12 +246,15 @@ change when audit saw it.
 ```
 /usr/local/sbin/eac-monitor                  the monitor
 /usr/local/sbin/eac-monitor-uninstall        the uninstaller
+/usr/local/sbin/eac-snapshot                 update checks
 /etc/eac-monitor.conf                        configuration
 /etc/audit/rules.d/eac-monitor.rules         audit rules
 /etc/audit/auditd.conf.eacm-backup           your original auditd.conf
 /etc/systemd/system/eacm-pre.service         } attached to easyanticheat_eos.service
 /etc/systemd/system/eacm-session.service     } (symlinks in easyanticheat_eos.service.wants/)
+/etc/systemd/system/eacm-updates.{timer,service}   update checks, every 5 minutes
 /var/lib/eac-monitor/                        state, sessions, reports
+/var/lib/eac-monitor/snapshots, updates/     update check snapshots, state and history (root only)
 /run/eac-monitor/                            the active session marker
 ~/.local/bin/eac-monitor-notify              notifier
 ~/.config/autostart/eac-monitor-notify.desktop

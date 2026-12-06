@@ -43,3 +43,10 @@ the limits already listed in the README under "What it cannot see".
   report.
 - The monitor does not use the network and does not execute anything taken from the data it
   parses.
+- `eac-snapshot` (update checks) runs as root from `eacm-updates.timer`. It reads home folders
+  in a child process that runs as that user, so links planted there cannot make root read files
+  the user could not. It never stores the contents of sensitive files (only their hash), keeps
+  snapshots in a root-only folder (`0700`) and refuses a snapshot folder that other users can
+  write. Strings from the system go through `clean()` before they reach a report or a
+  terminal, and its reports reach the notifier through the same folder and permissions as the
+  session reports. The 5-minute check starts no program.

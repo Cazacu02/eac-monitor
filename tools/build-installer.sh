@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=dist/eac-monitor-install.sh
 mkdir -p dist
-files=(eac-monitor eac-monitor-notify eac-monitor-uninstall eacm-pre.service eacm-session.service)
+files=(eac-monitor eac-monitor-notify eac-monitor-uninstall eacm-pre.service eacm-session.service
+       eac-snapshot eacm-updates.service eacm-updates.timer)
 block=$(mktemp)
 trap 'rm -f "$block"' EXIT
 {

@@ -1,0 +1,50 @@
+# RAPORT DE EXEMPLU (VERIFICARE LA ACTUALIZARE). Generat de tools/make-samples.py dintr-un
+# fixture inventat din tests/test_snapshot.py: Fortnite și Easy Anti-Cheat au fost
+# actualizate în timpul unei actualizări obișnuite a sistemului. Așa arată majoritatea.
+
+════════════════════════════════════════════════════════════════════════
+ EAC MONITOR — SCHIMBĂRI ÎN SISTEM 1.1.0
+ Verificarea 20261208-193055-update
+════════════════════════════════════════════════════════════════════════
+Motiv:     actualizare Epic Games / Fortnite
+           Fortnite Release-33.10-CL-48123456 → Release-33.11-CL-48555555
+           binar Easy Anti-Cheat actualizat: /usr/local/bin/easyanticheat_eos
+Înainte:   20261208-180412-auto-baseline  (2026-12-08 18:04:12, kernel 6.8.0-90-generic)
+După:      20261208-193055-auto-update  (2026-12-08 19:30:55, kernel 6.8.0-90-generic)
+
+VERDICT: ✅ NIMIC SUSPECT — toate schimbările vin din actualizări de pachete sau sunt de rutină.
+         2 lucruri de știut sunt în secțiunea 2.
+
+── 1. SCHIMBĂRI CRITICE (privilegii, pornire automată, încredere, boot — fără update de pachet) ────
+ (niciuna)
+
+── 2. DE ȘTIUT ─────────────────────────────────────────────────────────
+   1. [fișiere] ~ /home/alice/.local/share/applications/Fortnite.desktop  [Epic/EAC]
+      conținut schimbat
+      @@ -2,2 +2,2 @@
+       Name=Fortnite
+      -Exec=epic-games-launcher com.epicgames.launcher://apps/Fortnite?action=launch
+      +Exec=epic-games-launcher com.epicgames.launcher://apps/Fortnite?action=launch&silent=true
+   2. [fișiere] ~ /usr/local/bin/easyanticheat_eos  [Epic/EAC]
+      fișier propriu Easy Anti-Cheat (instalat și actualizat de launcher-ul Epic Games)
+      conținut schimbat
+
+── 3. RUTINĂ (pe scurt) ────────────────────────────────────────────────
+ Fișiere schimbate de actualizări de pachete: 7 în 2 pachet(e)
+     linux-firmware (4), mesa-vulkan-drivers:amd64 (3)
+ Pachete actualizate: 2
+     deb/linux-firmware 20240318.git3b128b60-0ubuntu2.9 → 20240318.git3b128b60-0ubuntu2.10
+     deb/mesa-vulkan-drivers:amd64 25.0.7-0ubuntu0.24.04.1 → 25.0.7-0ubuntu0.24.04.2
+
+── 4. Note despre acoperire ────────────────────────────────────────────
+ (niciuna)
+
+── 5. Ce NU poate vedea această verificare ─────────────────────────────
+ • Vede schimbări, nu intenții: îți spune că a apărut un serviciu sau un program eBPF,
+   nu ce face.
+ • /usr, /opt și /boot sunt comparate după mărime, timpi, proprietar și permisiuni (rapid),
+   nu după hash-ul conținutului. Orice schimbare de conținut schimbă ctime-ul fișierului.
+ • Ceva care rulează ca root ar putea modifica instantaneele. Pentru verificări importante
+   păstrează o copie în altă parte sau compară cu un instantaneu Timeshift.
+ • Folderele mari de date (/var/lib/docker, /var/lib/flatpak, /var/log, /var/cache) și /home
+   sunt căutate după fișiere setuid doar cu --deep.

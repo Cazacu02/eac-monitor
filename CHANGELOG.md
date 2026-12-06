@@ -6,6 +6,31 @@ uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **Update checks** (`eac-snapshot`): between sessions, EAC Monitor notices when Epic Games,
+  Fortnite or EAC change (the Fortnite version is read from the game's `.exe`). It waits until
+  the download finishes and the game closes, then compares the whole system with the previous
+  snapshot: packages, services, kernel modules, eBPF programs, listening ports, setuid binaries,
+  boot and kernel security settings, system files and autostart places in home folders. Every
+  changed file is checked against the package manager, so a normal update is routine while
+  software installed or changed outside it is critical. It also checks after every Fortnite
+  session and every 12 hours.
+- `eacm-updates.timer`: a cheap check every 5 minutes that starts no program (it reads the
+  dpkg database and a few files directly), at idle CPU and disk priority, never while the game
+  or EAC runs.
+- Update reports go through the same notifier (with **Download report**) and the same
+  `eac-monitor reports/show/save`, in English and Romanian.
+- `sudo eac-snapshot guard`: a manual before/after check around anything you want to test.
+- New settings: `UPDATE_CHECK`, `UPDATE_NOTIFY`, `FORTNITE_DIRS`, `LAUNCHER_PATHS`,
+  `UPDATE_STABLE_MINUTES`, `UPDATE_REFRESH_HOURS`, `SNAPSHOT_KEEP`.
+- Sample update reports in `docs/` and unit tests for the update checks.
+
+### Changed
+- `eac-monitor status` shows the update checks and their last result.
+- The audit rules also watch `/usr/local/sbin/eac-snapshot` (self-protection).
+- The installer installs and enables the update checks, and removes the stand-alone
+  `eac-snapshot` preview if it finds one; the uninstaller removes them.
+
 ## [1.1.0] - 2026-12-05
 
 First public release.

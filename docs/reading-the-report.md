@@ -104,6 +104,27 @@ events are merged into one line with a time range and `×N`. Very long sessions 
 lines. The full data is in `/var/log/audit` (`sudo ausearch -k eacm_mem -i`, etc.) until
 auditd rotates it.
 
+## Update check reports
+
+Update checks (`eac-snapshot`) write a shorter report with the same verdict style. Samples:
+[normal update](sample-update-report.txt) · [alert](sample-update-report-alert.txt).
+
+| Section | What is in it |
+|---|---|
+| header | why the check ran (an Epic/Fortnite update and what changed, a session, a periodic check) and the two snapshots it compares |
+| 1. Critical changes | privileges, autostart, trust and boot changes that **no package update** explains, with the reason and, for text files, the lines that were added or removed |
+| 2. Worth knowing | new packages, modules and services, config changes from updates, Easy Anti-Cheat's own files |
+| 3. Routine | package upgrades and the files they changed, counted per package; regenerated caches |
+| 4. Coverage notes | what could not be checked (no `bpftool`, no systemd, a home folder that could not be read…) |
+| 5. What it cannot see | the limits of this kind of check |
+
+Before you panic about a critical change: **changes you made yourself show up too** (a program
+you installed by hand, a config file you edited, an SSH key you added). Check the time window
+in the header. If you did not do it and the change is tagged `[Epic/EAC]`, keep the report
+(`sudo eac-snapshot report`), roll back if you can (Timeshift) and share what you found.
+To see everything, including routine changes: `sudo eac-snapshot diff BEFORE AFTER --all`
+with the two snapshot names from the header.
+
 ## If you find something critical
 
 1. **Download the report** (or `eac-monitor save latest`). It is deleted when the

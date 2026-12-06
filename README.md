@@ -18,6 +18,11 @@ using the kernel's own audit subsystem, the firewall and periodic sampling. Ever
 starts you get a notification. When it stops you get a verdict and a plain-language report
 with a **Download report** button. If you don't download it, it deletes itself.
 
+Between sessions it also watches for **Epic Games, Fortnite and EAC updates**. When something
+Epic changes, it waits for the download to finish and the game to close, compares the whole
+system with the previous snapshot and tells you if the update changed anything outside normal
+package updates ([update checks](#update-checks)).
+
 ```
 VERDICT: ✅ NOTHING SUSPICIOUS — EAC stayed within expected behaviour.
          5 things worth knowing are listed in section 3.
@@ -37,6 +42,9 @@ VERDICT: ✅ NOTHING SUSPICIOUS — EAC stayed within expected behaviour.
 Full samples: [a normal session](docs/sample-report.txt) ·
 [the same in Romanian](docs/sample-report.ro.txt) ·
 [what an alert looks like](docs/sample-report-alert.txt) (made-up data).
+Update checks: [a normal update](docs/sample-update-report.txt) ·
+[the same in Romanian](docs/sample-update-report.ro.txt) ·
+[an alert](docs/sample-update-report-alert.txt) (made-up data).
 
 > **Not affiliated with Epic Games.** This is an independent, community tool. It is passive:
 > it never touches the game or EAC and it cannot block anything. It only observes and reports.
@@ -49,6 +57,7 @@ Full samples: [a normal session](docs/sample-report.txt) ·
 - [Requirements](#requirements)
 - [Install](#install)
 - [Using it](#using-it)
+- [Update checks](#update-checks)
 - [Reading the report](#reading-the-report)
 - [What it cannot see](#what-it-cannot-see)
 - [FAQ](#faq)
@@ -67,6 +76,7 @@ Full samples: [a normal session](docs/sample-report.txt) ·
 | **Integrity snapshot** | before EAC starts vs after it stops | kernel modules, eBPF pins, security sysctls (`kexec`, `ptrace_scope`, `kptr_restrict`…), lockdown mode, root listening ports, firewall rules, mounts, the files above |
 | **eBPF listing** (optional, `bpftool`) | 15 s and 2 min after EAC starts | which eBPF programs EAC loaded and where they hook; whether they were unloaded at the end |
 | **Self-protection** | health checks every 30 s | lost audit events, auditd restarts, audit rules removed or changed, changes to the monitor itself. Optional **lock mode** makes the rules immutable until reboot |
+| **Update checks** (`eac-snapshot`, between sessions) | a cheap check every 5 min; a full snapshot when Epic, Fortnite or EAC change, after every session and every 12 h | software installed or changed outside the package manager, new services and autostart entries, setuid binaries, sudoers/polkit/PAM/repository changes, kernel modules, eBPF programs, open ports, boot and kernel security settings |
 
 Every finding is sorted into one of three tiers:
 
@@ -128,11 +138,12 @@ What the installer does, in 7 steps it prints as it goes:
 
 1. installs `auditd`, `nftables` and `python3` if missing (and checks Python ≥ 3.10)
 2. cleans up older versions, if any
-3. installs the monitor in `/usr/local/sbin` and writes `/etc/eac-monitor.conf`
+3. installs the monitor and `eac-snapshot` in `/usr/local/sbin` and writes `/etc/eac-monitor.conf`
    (an existing config is kept; new settings are added)
 4. raises auditd's log size (8 × 50 MB, rotated) and loads the audit rules from
    `/etc/audit/rules.d/eac-monitor.rules`. The original `auditd.conf` is backed up.
-5. installs two systemd services that start and stop **together with EAC**
+5. installs two systemd services that start and stop **together with EAC**, and the
+   [update check](#update-checks) timer
 6. installs the notifier in your desktop session (XDG autostart) and starts it
 7. checks that everything is in place and prints `eac-monitor status`
 
@@ -176,6 +187,12 @@ the same notifications.
 | `RETENTION_DAYS` | `3` | days to keep reports that were never shown |
 | `EXTRA_GAME_PATHS` | empty | extra folders to treat as game files, separated by `:` |
 | `LOCK_AUDIT` | `no` | lock mode, set it with `eac-monitor lock on\|off` |
+| `UPDATE_CHECK` | `yes` | [update checks](#update-checks) between sessions (`eac-snapshot updates on\|off`) |
+| `UPDATE_NOTIFY` | `updates` | `updates`: every Epic/Fortnite update and Epic-related critical changes · `attention`: only critical changes · `all`: also critical changes not related to Epic · `off` |
+| `FORTNITE_DIRS`, `LAUNCHER_PATHS` | empty | Fortnite folders and launcher files, if they are not found automatically, separated by `:` |
+| `UPDATE_STABLE_MINUTES` | `10` | after a change, wait until nothing changed for this long |
+| `UPDATE_REFRESH_HOURS` | `12` | compare at least this often, even if nothing Epic changed |
+| `SNAPSHOT_KEEP` | `12` | automatic snapshots to keep |
 
 ### Lock mode
 
@@ -187,6 +204,42 @@ After that nobody, not even root, can change or remove them until the next reboo
 The cost: until you reboot, no program can change audit rules, and that includes upgrades of
 EAC Monitor itself. `lock off` stops locking at future sessions. A lock that is already active
 stays until reboot.
+
+## Update checks
+
+EAC Monitor watches EAC while it runs. **Update checks** cover the time in between: what the
+Epic Games launcher, a Fortnite patch or an EAC update changed on your system.
+
+- Every 5 minutes, `eacm-updates.timer` runs a cheap check of the Fortnite build (read from
+  the game's `.exe`), the launcher's files, the EAC binary and unit, Epic packages (deb, rpm,
+  pacman, flatpak, snap) and Proton runtimes. It starts no programs.
+- When one of them changes, it waits until nothing has changed for 10 minutes and the game and
+  EAC have stopped. Then it takes a snapshot of the system and compares it with the previous
+  one. The same comparison also runs after every Fortnite session and every 12 hours.
+- Every changed file is checked against the package manager. Changes from a normal system
+  update are **routine**. These are **critical**: a binary no package owns, a package file
+  changed without an update, a new sudoers rule, service, autostart entry or SSH key, a setuid
+  binary, a kernel module, an eBPF program, an open port, a changed boot or kernel security
+  setting. An update of Easy Anti-Cheat's own files is *worth knowing*, not critical.
+- You get a notification for every Epic/Fortnite update (🔄 *Fortnite updated:
+  Release-33.11… · 0 critical*), and for Epic-related critical changes found after a session.
+  It comes with the same **Download report** button.
+
+| Command | What it does |
+|---|---|
+| `sudo eac-snapshot status` | on/off, what it found (Fortnite version, launcher, EAC…), recent checks |
+| `sudo eac-snapshot report [N]` | show a check report (`--list` lists them) |
+| `sudo eac-snapshot check --now` | compare right now, without waiting |
+| `sudo eac-snapshot updates on\|off` | turn update checks on or off |
+| `sudo eac-snapshot guard [label]` | manual before/after: snapshot, you update or play, snapshot, report |
+| `sudo eac-snapshot take` · `diff [A [B]]` · `list` | manual snapshots and comparisons |
+
+Snapshots stay in `/var/lib/eac-monitor/snapshots` (root only, a few MB each, the last 12 are
+kept). The contents of sensitive files (`/etc/shadow`, SSH host keys, Wi-Fi and VPN
+configurations…) are never stored, only their hash. Home folders are read with your own
+permissions. With `bpftool` installed, eBPF programs are listed by name and attach point.
+Samples: [a normal update](docs/sample-update-report.txt) ·
+[an alert](docs/sample-update-report-alert.txt) (made-up data).
 
 ## Reading the report
 
@@ -227,6 +280,9 @@ The report includes this list too, because a monitor that hides its limits is wo
 - **A kernel-level adversary.** Code running inside the kernel (a module or eBPF program) can
   in principle hide from audit. The monitor would see the module being loaded, and the eBPF
   programs being loaded, but not what they do afterwards.
+- **Between sessions**, update checks see changes, not intent, and compare `/usr`, `/opt` and
+  `/boot` by size, times and owner (fast), not by content hash. Each update report lists its
+  own limits.
 
 ## FAQ
 
@@ -245,7 +301,8 @@ No. There is no network code in it. Reports stay in `/var/lib/eac-monitor/report
 **Does it slow down the game?**
 It is designed to be light: most audit rules only match the EAC binary, the sampler wakes once
 per second, and the heavy analysis runs after EAC stops. No slowdown was noticed in testing,
-but it has not been benchmarked.
+but it has not been benchmarked. Update checks never run while the game or EAC runs, use idle
+CPU and disk priority, and the 5-minute check only reads a few files.
 
 **Can it block EAC from doing something bad?**
 No. It is a monitor, not a sandbox. If a report worries you, stop the game, keep the report,
@@ -281,7 +338,7 @@ was active, the audit rules stay loaded until the next reboot.
 make lint      # pyflakes + bash -n + shellcheck
 make test      # unit tests (no root, no auditd needed: audit logs are synthesised)
 make dist      # build dist/eac-monitor-install.sh + .sha256
-make samples   # regenerate docs/sample-report*.txt
+make samples   # regenerate docs/sample-*.txt
 sudo make e2e  # end-to-end test with real audit rules and a fake EAC. Use a throwaway VM.
 ```
 
@@ -289,7 +346,9 @@ sudo make e2e  # end-to-end test with real audit rules and a fake EAC. Use a thr
 src/eac-monitor             the monitor (Python 3.10+, standard library only)
 src/eac-monitor-notify      desktop notifier (bash, runs as your user)
 src/eac-monitor-uninstall   uninstaller
-src/eacm-*.service          systemd units bound to easyanticheat_eos.service
+src/eac-snapshot            update checks: snapshots and comparison (Python 3.10+, stdlib only)
+src/eacm-pre|session.service  systemd units bound to easyanticheat_eos.service
+src/eacm-updates.*          the timer and service that run `eac-snapshot check`
 install.sh                  installer (reads src/; the release version embeds it)
 tools/                      build-installer.sh, make-samples.py
 tests/                      unit tests; tests/e2e: end-to-end test with a fake EAC

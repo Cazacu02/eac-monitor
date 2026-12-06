@@ -19,6 +19,11 @@ fiecare dată când pornește EAC primești o notificare. Când se oprește, pri
 un raport în limbaj clar, cu butonul **Descarcă raportul**. Dacă nu îl descarci, se șterge
 singur.
 
+Între sesiuni urmărește și **actualizările Epic Games, Fortnite și EAC**. Când se schimbă ceva
+de la Epic, așteaptă să se termine descărcarea și să se închidă jocul, compară tot sistemul
+cu instantaneul anterior și îți spune dacă actualizarea a schimbat ceva în afara
+actualizărilor obișnuite de pachete ([verificări la actualizări](#verificări-la-actualizări)).
+
 ```
 VERDICT: ✅ NIMIC SUSPECT — EAC a rămas în limitele așteptate.
          5 lucruri de știut sunt în secțiunea 3.
@@ -38,6 +43,9 @@ VERDICT: ✅ NIMIC SUSPECT — EAC a rămas în limitele așteptate.
 Exemple complete: [o sesiune normală](docs/sample-report.ro.txt) ·
 [aceeași în engleză](docs/sample-report.txt) ·
 [cum arată o alertă](docs/sample-report-alert.txt) (date inventate, în engleză).
+Verificări la actualizări: [o actualizare normală](docs/sample-update-report.ro.txt) ·
+[aceeași în engleză](docs/sample-update-report.txt) ·
+[o alertă](docs/sample-update-report-alert.txt) (date inventate, în engleză).
 
 > **Nu are legătură cu Epic Games.** E un instrument independent, făcut de comunitate. E
 > pasiv: nu atinge niciodată jocul sau EAC și nu poate bloca nimic. Doar observă și raportează.
@@ -50,6 +58,7 @@ Exemple complete: [o sesiune normală](docs/sample-report.ro.txt) ·
 - [Cerințe](#cerințe)
 - [Instalare](#instalare)
 - [Utilizare](#utilizare)
+- [Verificări la actualizări](#verificări-la-actualizări)
 - [Cum citești raportul](#cum-citești-raportul)
 - [Ce nu poate vedea](#ce-nu-poate-vedea)
 - [Întrebări frecvente](#întrebări-frecvente)
@@ -68,6 +77,7 @@ Exemple complete: [o sesiune normală](docs/sample-report.ro.txt) ·
 | **Instantaneu de integritate** | înainte să pornească EAC vs după ce se oprește | module de kernel, obiecte eBPF fixate, sysctl-uri de securitate (`kexec`, `ptrace_scope`, `kptr_restrict`…), modul lockdown, porturi ascultate de root, regulile firewall, montări, fișierele de mai sus |
 | **Lista eBPF** (opțional, `bpftool`) | la 15 s și la 2 min după pornirea EAC | ce programe eBPF a încărcat EAC și unde se agață; dacă au fost descărcate la final |
 | **Autoprotecție** | verificări la fiecare 30 s | evenimente audit pierdute, reporniri auditd, reguli audit șterse sau schimbate, modificări ale monitorului însuși. **Modul blocat** opțional face regulile imposibil de modificat până la repornire |
+| **Verificări la actualizări** (`eac-snapshot`, între sesiuni) | o verificare ușoară la 5 min; un instantaneu complet când se schimbă Epic, Fortnite sau EAC, după fiecare sesiune și la 12 ore | programe instalate sau schimbate pe lângă managerul de pachete, servicii și intrări de pornire automată noi, binare setuid, schimbări în sudoers/polkit/PAM/depozite, module de kernel, programe eBPF, porturi deschise, setări de securitate ale boot-ului și kernelului |
 
 Fiecare constatare intră într-una din trei categorii:
 
@@ -130,11 +140,12 @@ Ce face instalatorul, în 7 pași pe care îi afișează pe rând:
 
 1. instalează `auditd`, `nftables` și `python3` dacă lipsesc (și verifică Python ≥ 3.10)
 2. curăță versiunile mai vechi, dacă există
-3. instalează monitorul în `/usr/local/sbin` și scrie `/etc/eac-monitor.conf`
+3. instalează monitorul și `eac-snapshot` în `/usr/local/sbin` și scrie `/etc/eac-monitor.conf`
    (o configurare existentă e păstrată; setările noi sunt adăugate)
 4. mărește jurnalele auditd (8 × 50 MB, rotite) și încarcă regulile audit din
    `/etc/audit/rules.d/eac-monitor.rules`. `auditd.conf` original e salvat ca backup.
-5. instalează două servicii systemd care pornesc și se opresc **odată cu EAC**
+5. instalează două servicii systemd care pornesc și se opresc **odată cu EAC**, plus timer-ul
+   [verificărilor la actualizări](#verificări-la-actualizări)
 6. instalează notificatorul în sesiunea ta grafică (autostart XDG) și îl pornește
 7. verifică dacă totul e la locul lui și afișează `eac-monitor status`
 
@@ -178,6 +189,12 @@ trimite aceleași notificări.
 | `RETENTION_DAYS` | `3` | câte zile se păstrează rapoartele neafișate |
 | `EXTRA_GAME_PATHS` | gol | foldere suplimentare tratate ca fișiere ale jocului, separate prin `:` |
 | `LOCK_AUDIT` | `no` | modul blocat, se setează cu `eac-monitor lock on\|off` |
+| `UPDATE_CHECK` | `yes` | [verificările la actualizări](#verificări-la-actualizări) dintre sesiuni (`eac-snapshot updates on\|off`) |
+| `UPDATE_NOTIFY` | `updates` | `updates`: fiecare actualizare Epic/Fortnite și schimbările critice legate de Epic · `attention`: doar schimbările critice · `all`: și schimbările critice fără legătură cu Epic · `off` |
+| `FORTNITE_DIRS`, `LAUNCHER_PATHS` | gol | folderele Fortnite și fișierele launcher-ului, dacă nu sunt găsite automat, separate prin `:` |
+| `UPDATE_STABLE_MINUTES` | `10` | după o schimbare, așteaptă atâtea minute fără nicio altă schimbare |
+| `UPDATE_REFRESH_HOURS` | `12` | compară cel puțin atât de des, chiar dacă nu s-a schimbat nimic de la Epic |
+| `SNAPSHOT_KEEP` | `12` | câte instantanee automate se păstrează |
 
 ### Modul blocat
 
@@ -190,6 +207,45 @@ următoarea repornire.
 Prețul: până repornești, niciun program nu poate schimba regulile audit, inclusiv un upgrade
 al EAC Monitor. `lock off` oprește blocarea la sesiunile viitoare. O blocare deja activă
 rămâne până la repornire.
+
+## Verificări la actualizări
+
+EAC Monitor urmărește EAC cât timp rulează. **Verificările la actualizări** acoperă timpul
+dintre sesiuni: ce au schimbat în sistemul tău launcher-ul Epic Games, un patch Fortnite sau o
+actualizare EAC.
+
+- La fiecare 5 minute, `eacm-updates.timer` face o verificare ușoară: build-ul Fortnite (citit
+  din `.exe`-ul jocului), fișierele launcher-ului, binarul și unitatea EAC, pachetele Epic
+  (deb, rpm, pacman, flatpak, snap) și runtime-urile Proton. Nu pornește niciun program.
+- Când se schimbă ceva, așteaptă să nu se mai schimbe nimic timp de 10 minute și să se
+  oprească jocul și EAC. Apoi ia un instantaneu al sistemului și îl compară cu cel anterior.
+  Aceeași comparație rulează și după fiecare sesiune Fortnite și la fiecare 12 ore.
+- Fiecare fișier schimbat e verificat în managerul de pachete. Schimbările dintr-o
+  actualizare obișnuită a sistemului sunt de **rutină**. Sunt **critice**: un binar care nu
+  aparține niciunui pachet, un fișier de pachet schimbat fără actualizare, o regulă sudoers,
+  un serviciu, o intrare de pornire automată sau o cheie SSH nouă, un binar setuid, un modul
+  de kernel, un program eBPF, un port deschis, o setare de securitate a boot-ului sau a
+  kernelului schimbată. Actualizarea fișierelor proprii Easy Anti-Cheat e *de știut*, nu
+  critică.
+- Primești o notificare la fiecare actualizare Epic/Fortnite (🔄 *Fortnite actualizat:
+  Release-33.11… · 0 critice*) și pentru schimbările critice legate de Epic găsite după o
+  sesiune, cu același buton **Descarcă raportul**.
+
+| Comandă | Ce face |
+|---|---|
+| `sudo eac-snapshot status` | pornit/oprit, ce a găsit (versiunea Fortnite, launcher, EAC…), ultimele verificări |
+| `sudo eac-snapshot report [N]` | afișează un raport (`--list` le listează) |
+| `sudo eac-snapshot check --now` | compară imediat, fără să aștepte |
+| `sudo eac-snapshot updates on\|off` | pornește sau oprește verificările la actualizări |
+| `sudo eac-snapshot guard [etichetă]` | înainte/după manual: instantaneu, tu actualizezi sau joci, instantaneu, raport |
+| `sudo eac-snapshot take` · `diff [A [B]]` · `list` | instantanee și comparații manuale |
+
+Instantaneele stau în `/var/lib/eac-monitor/snapshots` (doar root, câțiva MB fiecare, se
+păstrează ultimele 12). Conținutul fișierelor sensibile (`/etc/shadow`, cheile SSH ale
+sistemului, configurările Wi-Fi și VPN…) nu e salvat niciodată, doar hash-ul lor. Folderele
+home sunt citite cu permisiunile tale. Cu `bpftool` instalat, programele eBPF apar cu nume și
+punct de atașare. Exemple: [o actualizare normală](docs/sample-update-report.ro.txt) ·
+[o alertă](docs/sample-update-report-alert.txt) (date inventate, în engleză).
 
 ## Cum citești raportul
 
@@ -231,6 +287,9 @@ niciunul:
 - **Un adversar la nivel de kernel.** Codul care rulează în kernel (un modul sau un program
   eBPF) se poate ascunde, în principiu, de audit. Monitorul ar vedea încărcarea modulului și
   a programelor eBPF, dar nu ce fac ele după aceea.
+- **Între sesiuni**, verificările la actualizări văd schimbări, nu intenții, și compară `/usr`,
+  `/opt` și `/boot` după mărime, timpi și proprietar (rapid), nu după hash-ul conținutului.
+  Fiecare raport de actualizare își listează propriile limite.
 
 ## Întrebări frecvente
 
@@ -250,6 +309,8 @@ Nu. Nu conține deloc cod de rețea. Rapoartele stau în `/var/lib/eac-monitor/r
 E gândit să fie ușor: majoritatea regulilor audit se potrivesc doar pe binarul EAC,
 eșantionarea se trezește o dată pe secundă, iar analiza grea rulează după ce se oprește EAC.
 La testare nu s-a observat nicio încetinire, dar n-a fost măsurat cu benchmark-uri.
+Verificările la actualizări nu rulează niciodată cât merge jocul sau EAC, folosesc prioritate
+minimă la procesor și disc, iar verificarea de la 5 minute doar citește câteva fișiere.
 
 **Poate împiedica EAC să facă ceva rău?**
 Nu. E un monitor, nu un sandbox. Dacă un raport te îngrijorează, oprește jocul, păstrează
@@ -286,7 +347,7 @@ Dacă modul blocat era activ, regulile audit rămân încărcate până la urmă
 make lint      # pyflakes + bash -n + shellcheck
 make test      # teste unitare (fără root, fără auditd: jurnalele audit sunt sintetizate)
 make dist      # construiește dist/eac-monitor-install.sh + .sha256
-make samples   # regenerează docs/sample-report*.txt
+make samples   # regenerează docs/sample-*.txt
 sudo make e2e  # test end-to-end cu reguli audit reale și un EAC fals. Folosește o mașină virtuală de unică folosință.
 ```
 

@@ -36,6 +36,7 @@ SESSION_DIR = os.path.join(STATE_DIR, "sessions")
 RULES_FILE = os.environ.get("EACM_RULES_FILE", "/etc/audit/rules.d/eac-monitor.rules")
 LOCK_RULES_FILE = "/etc/audit/rules.d/zz-eac-monitor-lock.rules"   # legacy (1.0)
 SELF_PATH = "/usr/local/sbin/eac-monitor"
+SNAPSHOT_PATH = "/usr/local/sbin/eac-snapshot"     # update checks (eac-snapshot)
 NFT_TABLE = "eacm"
 CGROUP_ROOT = os.environ.get("EACM_CGROUP_ROOT", "/sys/fs/cgroup")
 AUDITD_EXES = ("/usr/sbin/auditd", "/sbin/auditd")
@@ -70,7 +71,8 @@ Commands:
   eac-monitor gen-rules [--install]   print / reinstall the audit rules          [sudo]
   eac-monitor lock on|off             lock the audit rules during EAC sessions   [sudo]
   eac-monitor --version
-Used internally by the systemd services: pre, run""",
+Used internally by the systemd services: pre, run
+What Epic / Fortnite updates change on the system: eac-snapshot --help""",
         "need_root": "Run with sudo: sudo eac-monitor {args}",
         "sim_start": "Test session {id}: {secs} s without EAC…",
         "sim_done": "Done. The report is in {path} — the notification should appear now.",
@@ -107,6 +109,9 @@ Used internally by the systemd services: pre, run""",
         "st_pending": "reports not downloaded: {n}",
         "st_user": "notification user: {user}",
         "st_lang": "language: {lang}",
+        "st_updates": "update checks (eacm-updates.timer): {state} · last check: {last}",
+        "st_upd_never": "never",
+        "st_upd_result": "last result: {r}  (details: sudo eac-snapshot status)",
         # rules
         "rules_locked": "the audit rules are locked — new rules apply after reboot",
         "rules_partial": "only {loaded} of {expected} rules were loaded. {msg}",
@@ -440,7 +445,8 @@ Comenzi:
   eac-monitor gen-rules [--install]   afișează / reinstalează regulile audit     [sudo]
   eac-monitor lock on|off             blochează regulile audit în sesiunile EAC  [sudo]
   eac-monitor --version
-Folosite intern de serviciile systemd: pre, run""",
+Folosite intern de serviciile systemd: pre, run
+Ce schimbă actualizările Epic / Fortnite în sistem: eac-snapshot --help""",
         "need_root": "Rulează cu sudo: sudo eac-monitor {args}",
         "sim_start": "Sesiune de test {id}: {secs} s fără EAC…",
         "sim_done": "Gata. Raportul e în {path} — notificarea ar trebui să apară acum.",
@@ -476,6 +482,9 @@ Folosite intern de serviciile systemd: pre, run""",
         "st_pending": "rapoarte nedescărcate: {n}",
         "st_user": "utilizator notificări: {user}",
         "st_lang": "limbă: {lang}",
+        "st_updates": "verificări la actualizări (eacm-updates.timer): {state} · ultima: {last}",
+        "st_upd_never": "niciodată",
+        "st_upd_result": "ultimul rezultat: {r}  (detalii: sudo eac-snapshot status)",
         "rules_locked": "regulile audit sunt blocate — noile reguli se aplică după reboot",
         "rules_partial": "doar {loaded} din {expected} reguli s-au încărcat. {msg}",
         "rules_ok": "{loaded}/{expected} reguli încărcate",
@@ -1232,6 +1241,7 @@ def gen_rules(conf):
     for p in eac_unit_files(conf):
         a(f"-w {p} -p wa -k eacm_eacbin")
     a(f"-w {SELF_PATH} -p wa -k eacm_self")
+    a(f"-w {SNAPSHOT_PATH} -p wa -k eacm_self")
     a(f"-w {CONF_FILE} -p wa -k eacm_self")
     a("## 14. Persistence and critical configuration (any process)")
     seen = set()
@@ -3209,6 +3219,17 @@ def cmd_status():
         rc, out, _ = sh(["systemctl", "is-enabled", unit])
         print(f" {ok_(out.strip() == 'enabled')} " +
               t("st_unit", unit=unit, state=out.strip() or t("st_missing")))
+    rc, out, _ = sh(["systemctl", "is-enabled", "eacm-updates.timer"])
+    upd = {}
+    for line in (read_text(os.path.join(STATE_DIR, "updates.status")) or "").splitlines():
+        k, _, v = line.partition("=")
+        upd[k] = v
+    last = to_int(upd.get("LAST_RUN")) or 0
+    mark = ok_(out.strip() == "enabled") if is_yes(conf.get("UPDATE_CHECK", "yes")) else " "
+    print(f" {mark} " + t("st_updates", state=out.strip() or t("st_missing"),
+                          last=fmt_ts(last, "%Y-%m-%d %H:%M") if last else t("st_upd_never")))
+    if upd.get("RESULT"):
+        print("   " + t("st_upd_result", r=clean(upd["RESULT"], 160)))
     has_nft = bool(shutil.which("nft"))
     print(f" {ok_(has_nft)} " + t("st_nft", state=t("st_available" if has_nft else "st_unavailable")))
     rc, _, _ = sh(["bpftool", "version"])

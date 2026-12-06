@@ -1,0 +1,14 @@
+[Unit]
+Description=EAC Monitor — check what Epic Games / Fortnite updates changed on the system
+Documentation=https://github.com/Cazacu02/eac-monitor
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/eac-snapshot check
+TimeoutStartSec=15min
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+NoNewPrivileges=yes
+ProtectSystem=full

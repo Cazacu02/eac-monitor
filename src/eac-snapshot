@@ -1,0 +1,3155 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""EAC Monitor — eac-snapshot: what did that update change on my system?
+
+Single file, Python 3.10+ standard library only. It takes snapshots of the security-relevant
+state of the system (packages, services, kernel modules, eBPF, listening ports, setuid
+binaries, boot and kernel security settings, system files, autostart places in home folders)
+and compares them. Every changed file is checked against the package manager, so a normal
+system update is routine while a binary that no package owns, or a package file changed
+without a package update, is critical.
+
+The timer eacm-updates.timer runs `eac-snapshot check` every 5 minutes. That check is cheap
+(it starts no programs) and only compares the system when Epic Games, Fortnite or EAC changed,
+after a Fortnite session, or every UPDATE_REFRESH_HOURS. Reports go through the same notifier
+as the session reports. Run `eac-snapshot --help` for the commands.
+"""
+
+import datetime as dt
+import difflib
+import fcntl
+import glob
+import gzip
+import hashlib
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+VERSION = "1.1.0"
+FORMAT = 1
+
+CONF_FILE = os.environ.get("EACM_CONF", "/etc/eac-monitor.conf")
+STATE_DIR = os.environ.get("EACM_STATE_DIR", "/var/lib/eac-monitor")
+RUN_DIR = os.environ.get("EACM_RUN_DIR", "/run/eac-monitor")
+CGROUP_ROOT = os.environ.get("EACM_CGROUP_ROOT", "/sys/fs/cgroup")
+REPORT_DIR = os.path.join(STATE_DIR, "reports")      # shared with eac-monitor and the notifier
+SNAP_DIR = os.path.join(STATE_DIR, "snapshots")
+UPD_DIR = os.path.join(STATE_DIR, "updates")
+HISTORY_DIR = os.path.join(UPD_DIR, "history")
+UNIT_DIR = "/etc/systemd/system"
+TIMER = "eacm-updates.timer"
+DPKG_STATUS = "/var/lib/dpkg/status"
+PACMAN_LOCAL = "/var/lib/pacman/local"
+FLATPAK_SYSTEM = "/var/lib/flatpak/app"
+SNAP_ROOT = "/snap"
+
+DEFAULT_CONF = {
+    "USER": "",
+    "LANGUAGE": "auto",
+    "EAC_BIN": "/usr/local/bin/easyanticheat_eos",
+    "EAC_UNIT": "easyanticheat_eos.service",
+    "RETENTION_DAYS": "3",
+    "UPDATE_CHECK": "yes",
+    "UPDATE_NOTIFY": "updates",
+    "FORTNITE_DIRS": "",
+    "LAUNCHER_PATHS": "",
+    "UPDATE_STABLE_MINUTES": "10",
+    "UPDATE_REFRESH_HOURS": "12",
+    "SNAPSHOT_KEEP": "12",
+}
+
+COPY_MAX = 64 * 1024           # small text files are copied, so the report can show a diff
+HASH_MAX = 64 * 1024 * 1024    # bigger files are compared by size and time
+SHOW_LINES = 25                # diff lines shown per file
+LIST_MAX = 40                  # "worth knowing" entries shown before "… and N more"
+LOOKUP_MAX = 60000             # changed paths checked against the package manager
+MIN_FREE = 300 * 1024 * 1024   # don't take automatic snapshots below this much free space
+EAC_GRACE = 2 * 3600           # EAC running without the game blocks checks for at most this long
+HISTORY_KEEP = 50
+
+CRIT, NOTABLE, INFO = 3, 2, 1
+
+# ===================================================================== messages
+MSG = {
+    "en": {
+        "help": """eac-snapshot {version} — what did that update change on my system? (part of EAC Monitor)
+
+Automatic update checks (eacm-updates.timer, every 5 minutes):
+  eac-snapshot status                  what is watched, recent checks           [sudo]
+  eac-snapshot report [N] [--list]     show a check report (1 = the latest)     [sudo]
+  eac-snapshot updates on|off          turn automatic update checks on or off   [sudo]
+  eac-snapshot check [--now]           run one check (--now: compare right away) [sudo]
+
+Manual snapshots:
+  eac-snapshot guard [LABEL]           snapshot, you update or play, snapshot, report  [sudo]
+  eac-snapshot take [LABEL]            take a snapshot                          [sudo]
+  eac-snapshot diff [A [B]]            compare two snapshots (default: the last two)  [sudo]
+  eac-snapshot list | rm NAME… | prune --keep N                                 [sudo]
+
+Options: --all (list routine changes too), --deep (also search /home for setuid files),
+         -o FILE (diff: also write the report to FILE), --no-color, --dir DIR
+Exit status of check, diff and guard: 0 = nothing critical, 3 = critical changes, 1/2 = error""",
+        "need_root": "Run with sudo: sudo eac-snapshot {args}",
+        "bad_option": "Unknown option: {opt} (see: eac-snapshot --help)",
+        "label_bad": "The label may only contain letters, digits, '.', '_' and '-'.",
+        "dir_not_dir": "{path} is not a folder.",
+        "dir_unsafe": "Refusing to use {path}: it must be owned by root and not writable by others.",
+        "dir_parent_unsafe": "Refusing to use {path}: its parent folder is writable by other users.",
+        "no_snapshots": "No snapshots yet. Take one with: sudo eac-snapshot take",
+        "no_match": "No snapshot matches '{name}' (see: sudo eac-snapshot list).",
+        "need_two": "At least two snapshots are needed to compare (there are {n}).",
+        "same_snap": "Both sides are the same snapshot ({name}).",
+        "bad_format": "Snapshot {name} has an unsupported format.",
+        "rm_exact": "No snapshot is named '{name}' (the exact name is needed).",
+        "keep_bad": "Use: sudo eac-snapshot prune --keep N   (N at least 1)",
+        "removed": "removed {name}",
+        "col_name": "NAME",
+        "col_created": "CREATED",
+        "col_kernel": "KERNEL",
+        "col_size": "SIZE",
+        "taking": "Taking a snapshot…",
+        "step_packages": "packages",
+        "step_services": "services",
+        "step_modules": "kernel modules",
+        "step_bpf": "eBPF programs",
+        "step_ports": "listening ports",
+        "step_procs": "processes",
+        "step_posture": "boot and kernel security",
+        "step_files": "system files",
+        "step_homes": "home folders",
+        "step_done": "done ({secs} s)",
+        "saved": "saved {name} ({files} files tracked, {mb} MB, {secs} s)",
+        "note": "note: {msg}",
+        "compare_later": "Compare later with:  sudo eac-snapshot diff {name}",
+        "report_written": "Report written to {path}",
+        "guard_1": "[1/3] Taking the 'before' snapshot…",
+        "guard_2": "[2/3] Now do what you want to check: update the launcher or Fortnite, play a "
+                   "match…\n      When you are done, CLOSE Fortnite and the Epic launcher "
+                   "completely, then press Enter here.\n      (Ctrl+C cancels; the 'before' "
+                   "snapshot is kept.)",
+        "guard_busy": "Still running:",
+        "guard_busy_hint": "Close them for an accurate result and press Enter, or type 'go' and "
+                           "press Enter to continue anyway.",
+        "guard_cancel": "Cancelled. The 'before' snapshot was kept: {name}",
+        "guard_3": "[3/3] Taking the 'after' snapshot…",
+        "guard_saved": "The report was saved: sudo eac-snapshot report",
+        "lg_off": "update checks are off (UPDATE_CHECK in {conf})",
+        "lg_busy": "another check is already running",
+        "lg_wait_baseline": "no baseline yet; waiting until {game} stops",
+        "lg_space": "skipped: less than 300 MB free for snapshots",
+        "lg_baseline": "baseline snapshot taken ({what})",
+        "lg_change": "change detected ({what}); waiting until it settles{extra}",
+        "lg_change_game": " and {game} stops",
+        "lg_running": "{game} is running; the check runs after it stops",
+        "lg_settle": "change detected; waiting until it settles",
+        "lg_result": "{kind} check: {na} critical, {nn} worth knowing{extra}",
+        "lg_result_report": " — report {id}",
+        "lg_nochange": "no change",
+        "lg_error": "error: {err}",
+        "files_changed": "files changed",
+        "kind_update": "update",
+        "kind_session": "session",
+        "kind_refresh": "periodic",
+        "kind_manual": "manual",
+        "ch_fn": "Fortnite {a} → {b}",
+        "ch_fn_files": "Fortnite files updated ({v})",
+        "ch_fn_new": "Fortnite found: {path} ({v})",
+        "ch_fn_gone": "Fortnite no longer found at {path}",
+        "ch_updated": "{what} updated: {path}",
+        "ch_new": "new {what}: {path}",
+        "ch_removed": "{what} removed: {path}",
+        "what_launcher": "launcher",
+        "what_unit": "Epic/EAC unit file",
+        "what_eac": "Easy Anti-Cheat binary",
+        "what_runtime": "Proton runtime",
+        "ch_pkg": "package {k} {a} → {b}",
+        "ch_pkg_new": "package installed: {k} {v}",
+        "ch_pkg_gone": "package removed: {k}",
+        "ver_unknown": "version unknown",
+        "ver_missing": "game files missing",
+        "ss_fn": "Fortnite {v}",
+        "ss_fn_none": "Fortnite not found",
+        "ss_launchers": "{n} launcher file(s)",
+        "ss_pkgs": "{n} Epic package(s)",
+        "ss_units": "{n} Epic/EAC unit file(s)",
+        "st_title": "eac-snapshot {version} — automatic update checks",
+        "st_on": "Update checks: ON (every 5 minutes, and after every Fortnite session)",
+        "st_off": "Update checks: OFF ({why}) — turn on: sudo eac-snapshot updates on",
+        "st_next": "  next check:  {when}",
+        "st_last": "  last check:  {when}{res}",
+        "st_never": "never",
+        "st_ago": "{when} ({span} ago)",
+        "st_baseline": "  baseline:    {name}, taken {when}",
+        "st_pending": "  pending:     change seen {when}; waiting until it settles and the game stops",
+        "st_watch": "What it watches:",
+        "w_fn": "  Fortnite   {v}   ({path})",
+        "w_fn_none": "  Fortnite   not found — if it is installed, add its folder to FORTNITE_DIRS "
+                     "in {conf}",
+        "w_launcher": "  Launcher   {path}",
+        "w_launcher_none": "  Launcher   not found — if it is installed, add it to LAUNCHER_PATHS "
+                           "in {conf}",
+        "w_eac": "  EAC        {path}",
+        "w_runtime": "  Proton     {path}: {names}",
+        "w_pkg": "  Package    {k} {v}",
+        "w_unit": "  Service    {path}",
+        "st_recent": "Recent checks:",
+        "st_line": "  {n:>2}. {when}  {kind:<9} {na} critical, {nn} worth knowing  {what}",
+        "st_read": "Read one: sudo eac-snapshot report [N]",
+        "span_s": "{n} s",
+        "span_m": "{n} min",
+        "span_h": "{n} h",
+        "span_d": "{n} days",
+        "up_on": "Update checks are ON. Every 5 minutes a cheap check looks for Epic, Fortnite and "
+                 "EAC changes; the system is compared when they change and after every Fortnite "
+                 "session.",
+        "up_off": "Update checks are OFF. Snapshots and reports were kept.",
+        "up_no_units": "The eacm-updates units are not installed. Run the EAC Monitor installer "
+                       "first.",
+        "up_usage": "Use: sudo eac-snapshot updates on|off",
+        "up_failed": "systemctl failed: {err}",
+        "rp_none": "No checks with findings yet.",
+        "rp_bad": "No report #{n} (see: sudo eac-snapshot report --list).",
+        "r_title": " EAC MONITOR — SYSTEM CHANGES {version}",
+        "r_check": " Check {id}",
+        "r_reason": "Reason:    {what}",
+        "r_more": "           {what}",
+        "r_before": "Before:    {name}  ({when}, kernel {kernel})",
+        "r_after": "After:     {name}  ({when}, kernel {kernel})",
+        "trig_update": "Epic Games / Fortnite update",
+        "trig_session": "check after a Fortnite session",
+        "trig_refresh": "periodic check",
+        "trig_manual": "manual comparison",
+        "v_ok": "VERDICT: ✅ NOTHING SUSPICIOUS — every change came from package updates or is "
+                "routine.",
+        "v_ok_notable": "         {n} things worth knowing are listed in section 2.",
+        "v_alert": "VERDICT: ⚠️  {n} CRITICAL CHANGES — see section 1.",
+        "v_alert_hint": "         Changes you made yourself show up here too. If you did not "
+                        "expect them,\n         roll back (for example with Timeshift) and "
+                        "consider reporting what you found.",
+        "sec_crit": "1. CRITICAL CHANGES (privileges, autostart, trust, boot — no package update)",
+        "sec_notable": "2. WORTH KNOWING",
+        "sec_routine": "3. ROUTINE (summarised)",
+        "sec_notes": "4. Coverage notes",
+        "sec_limits": "5. What this check CANNOT see",
+        "none": " (none)",
+        "more": "     … and {n} more (use --all to see everything)",
+        "tag_epic": "[Epic/EAC]",
+        "rt_pkgfiles": " Files changed by package updates: {n} in {p} package(s)",
+        "rt_group": " {what}: {n}",
+        "rt_more": "     … and {n} more (use --all)",
+        "rg_generated": "Regenerated caches, indexes and backup copies",
+        "rg_upgraded": "Packages upgraded",
+        "rg_removed": "Packages removed",
+        "rg_files_removed": "Files removed",
+        "rg_unloaded": "Unloaded or detached",
+        "rg_closed": "Ports no longer listening",
+        "rg_started": "Services started (from packages)",
+        "rg_stopped": "Services stopped",
+        "rg_unit_state": "Unit state changes",
+        "rg_new_unit": "New units (not enabled)",
+        "rg_unit_removed": "Units removed",
+        "rg_root_proc": "New root processes (from packages)",
+        "rg_ended": "Epic/EAC processes that ended",
+        "rg_systemd": "systemd's own eBPF programs",
+        "rg_other": "Other routine changes",
+        "rg_monitor": "Loaded by EAC Monitor's own firewall counters",
+        "lim_intent": " • It sees changes, not intent: it can tell that a service or an eBPF program "
+                      "appeared,\n   not what it does.",
+        "lim_meta": " • /usr, /opt and /boot are compared by size, times, owner and permissions "
+                    "(fast), not by\n   content hash. Changing a file's content always changes "
+                    "its ctime.",
+        "lim_root": " • Something running as root could tamper with the snapshots. For high-stakes "
+                    "checks keep a\n   copy elsewhere, or compare against a Timeshift snapshot.",
+        "lim_skip": " • Large data folders (/var/lib/docker, /var/lib/flatpak, /var/log, /var/cache) "
+                    "and /home\n   are only searched for setuid files with --deep.",
+        "cat_boot": "boot/kernel",
+        "cat_ebpf": "eBPF",
+        "cat_modules": "modules",
+        "cat_privileged": "privileges",
+        "cat_network": "network",
+        "cat_services": "services",
+        "cat_processes": "processes",
+        "cat_packages": "packages",
+        "cat_files": "files",
+        "e_key": "+ new package signing key trusted: {k}",
+        "empty": "(empty)",
+        "w_ssh_keys": "controls who can log in to this account over SSH",
+        "w_ssh_cfg": "runs or changes behaviour on every SSH connection",
+        "w_autostart": "starts automatically for this user",
+        "w_env": "changes the environment of every session",
+        "w_xlogin": "runs at every graphical login",
+        "w_deleted_pkg": "belongs to {pkg}, which is still installed and was not updated",
+        "w_defence": "security configuration removed",
+        "w_accounts": "user or group accounts changed",
+        "w_efi": "EFI boot files changed without a bootloader update",
+        "w_from_update": "from the {pkg} update",
+        "w_owned_stale": "owned by {pkg}, which was not updated",
+        "w_no_pkg": "not from any package",
+        "w_modified": "package file modified, but {pkg} was not updated",
+        "w_belongs": "belongs to {pkg}",
+        "w_langpkg": "installed by pip/npm/gem, not by the system package manager",
+        "w_unowned": "not owned by any package",
+        "w_eac_own": "Easy Anti-Cheat's own file (installed and updated by the Epic Games launcher)",
+        "w_monitor_own": "EAC Monitor's own file (changes when you upgrade or reconfigure EAC Monitor)",
+        "d_type": "type changed: {a} → {b}",
+        "d_file": "file",
+        "d_symlink": "symlink",
+        "d_target": "symlink: {a} → {b}",
+        "d_perms": "permissions {a} → {b}",
+        "d_now_suid": "  (now setuid/setgid!)",
+        "d_owner": "owner {a} → {b}",
+        "d_size": "content changed (size {a} → {b} bytes)",
+        "d_attrs": "attributes changed (rewritten in place, xattrs or link count)",
+        "d_content": "content changed",
+        "d_more_lines": "… ({n} more lines)",
+        "d_link_to": "symlink → {target}",
+        "d_sensitive": "(contents not stored: sensitive file)",
+        "d_red_flag": "red flag in the added lines: {what}",
+        "e_bpf1": "{type} program '{name}'",
+        "e_bpfn": "{type} programs '{name}'",
+        "e_bpf_by": " (loaded by: {who})",
+        "e_bpf_up": "+ {what} loaded ({a} → {b})",
+        "e_bpf_down": "- {what} unloaded ({a} → {b})",
+        "d_bpf_hook": "can hook into the kernel ({type})",
+        "e_link_up": "+ {type} link attached: {attach} ({prog})",
+        "e_link_down": "- {type} link detached: {attach} ({prog})",
+        "e_mod_up": "+ kernel module loaded: {name}",
+        "e_mod_down": "- kernel module unloaded: {name}",
+        "d_mod_unowned": "module file not owned by any package",
+        "e_listen": "+ {proto} {ip}:{port} listening ({who}) — {where}",
+        "w_exposed": "reachable from the network",
+        "w_local": "local only",
+        "e_unlisten": "- {proto} {ip}:{port} ({who}) no longer listening",
+        "p_setuid": "setuid",
+        "p_setgid": "setgid",
+        "p_mode": "mode {m}",
+        "p_caps": "file capabilities",
+        "p_owner": "owner {o}",
+        "d_before": "before: {what}",
+        "d_not_update": "not from a package update",
+        "e_priv": "{op} {path}: {what}",
+        "e_priv_gone": "- {path} is no longer setuid or capable",
+        "e_unit_new": "+ unit {name} ({state})",
+        "e_unit_state": "~ unit {name}: {a} → {b}",
+        "e_unit_gone": "- unit {name} removed",
+        "e_svc_up": "+ {name} is running{path}",
+        "e_svc_down": "- {name} stopped",
+        "d_eac_still": "Epic/EAC service still running. EAC Linux v2 is supposed to stop when the "
+                       "game exits.",
+        "d_unit_unowned": "unit file not owned by any package",
+        "e_root_proc": "+ root process: {exe} ({comm})",
+        "d_deleted_bin": "runs a binary that was deleted or replaced (usually: updated, not "
+                         "restarted yet)",
+        "d_exe_unowned": "executable not owned by any package",
+        "e_epic_proc": "+ Epic/EAC process running: {name} ({uid})",
+        "d_still_running": "still running when the snapshot was taken",
+        "e_epic_proc_end": "- Epic/EAC process ended: {name}",
+        "n_lookup_cap": "{n} changed paths; only the first {max} were checked against the "
+                        "package manager",
+        "n_no_pm": "no package manager found: package updates cannot be told apart from other "
+                   "changes",
+        "n_bpf_mismatch": "eBPF was collected differently in the two snapshots ({a} / {b}): not "
+                          "compared",
+        "n_deep": "only one of the snapshots used --deep: setuid results for /home may differ",
+        "n_no_systemctl": "systemctl not found: services were not checked",
+        "n_no_systemd": "systemd is not running: running services were not checked",
+        "n_bpftool_kernel": "bpftool needs the tools for your kernel: sudo apt install "
+                            "linux-tools-{ver}",
+        "n_bpftool_failed": "bpftool failed: {msg}",
+        "n_bpftool_missing": "bpftool is not installed (Ubuntu/Mint: linux-tools-{ver}, Fedora: "
+                             "bpftool, Arch: bpf)",
+        "n_bpf_limited": "eBPF: only programs held open by a process are seen; names and attach "
+                         "points need bpftool",
+        "n_home_failed": "the home folder of {user} could not be read",
+        "n_raw": "{msg}",
+        "sm_fn_title": "🔄 Fortnite updated: {v}",
+        "sm_upd_title": "🔄 Epic Games update detected",
+        "sm_alert_title": "⚠️ EAC Monitor: {n} critical system change(s)",
+        "sm_ok_body": "{what} · 0 critical · {nn} worth knowing",
+        "sm_after_session": "found after your last Fortnite session",
+        "sm_periodic": "found during a periodic check",
+        "sm_epic_update": "found after an Epic Games / Fortnite update",
+    },
+    "ro": {
+        "help": """eac-snapshot {version} — ce a schimbat update-ul ăla în sistemul meu? (parte din EAC Monitor)
+
+Verificări automate la actualizări (eacm-updates.timer, la fiecare 5 minute):
+  eac-snapshot status                  ce urmărește, ultimele verificări          [sudo]
+  eac-snapshot report [N] [--list]     afișează un raport (1 = cel mai recent)    [sudo]
+  eac-snapshot updates on|off          pornește sau oprește verificările automate  [sudo]
+  eac-snapshot check [--now]           rulează o verificare (--now: compară imediat) [sudo]
+
+Instantanee manuale:
+  eac-snapshot guard [ETICHETĂ]        instantaneu, tu actualizezi sau joci, instantaneu, raport [sudo]
+  eac-snapshot take [ETICHETĂ]         ia un instantaneu                           [sudo]
+  eac-snapshot diff [A [B]]            compară două instantanee (implicit: ultimele două) [sudo]
+  eac-snapshot list | rm NUME… | prune --keep N                                   [sudo]
+
+Opțiuni: --all (arată și schimbările de rutină), --deep (caută fișiere setuid și în /home),
+         -o FIȘIER (diff: scrie raportul și în FIȘIER), --no-color, --dir FOLDER
+Codul de ieșire pentru check, diff și guard: 0 = nimic critic, 3 = schimbări critice, 1/2 = eroare""",
+        "need_root": "Rulează cu sudo: sudo eac-snapshot {args}",
+        "bad_option": "Opțiune necunoscută: {opt} (vezi: eac-snapshot --help)",
+        "label_bad": "Eticheta poate conține doar litere, cifre, '.', '_' și '-'.",
+        "dir_not_dir": "{path} nu este un folder.",
+        "dir_unsafe": "Nu folosesc {path}: trebuie să fie al lui root și să nu poată fi modificat "
+                      "de alții.",
+        "dir_parent_unsafe": "Nu folosesc {path}: folderul părinte poate fi modificat de alți "
+                             "utilizatori.",
+        "no_snapshots": "Niciun instantaneu încă. Ia unul cu: sudo eac-snapshot take",
+        "no_match": "Niciun instantaneu nu se potrivește cu '{name}' (vezi: sudo eac-snapshot "
+                    "list).",
+        "need_two": "Pentru comparație trebuie cel puțin două instantanee (există {n}).",
+        "same_snap": "Ambele părți sunt același instantaneu ({name}).",
+        "bad_format": "Instantaneul {name} are un format necunoscut.",
+        "rm_exact": "Niciun instantaneu nu se numește '{name}' (e nevoie de numele exact).",
+        "keep_bad": "Folosește: sudo eac-snapshot prune --keep N   (N cel puțin 1)",
+        "removed": "șters: {name}",
+        "col_name": "NUME",
+        "col_created": "CREAT",
+        "col_kernel": "KERNEL",
+        "col_size": "MĂRIME",
+        "taking": "Iau un instantaneu…",
+        "step_packages": "pachete",
+        "step_services": "servicii",
+        "step_modules": "module de kernel",
+        "step_bpf": "programe eBPF",
+        "step_ports": "porturi deschise",
+        "step_procs": "procese",
+        "step_posture": "securitate boot și kernel",
+        "step_files": "fișiere de sistem",
+        "step_homes": "foldere home",
+        "step_done": "gata ({secs} s)",
+        "saved": "salvat {name} ({files} fișiere urmărite, {mb} MB, {secs} s)",
+        "note": "notă: {msg}",
+        "compare_later": "Compară mai târziu cu:  sudo eac-snapshot diff {name}",
+        "report_written": "Raportul a fost scris în {path}",
+        "guard_1": "[1/3] Iau instantaneul „înainte”…",
+        "guard_2": "[2/3] Acum fă ce vrei să verifici: actualizează launcher-ul sau Fortnite, joacă "
+                   "un meci…\n      Când termini, ÎNCHIDE complet Fortnite și launcher-ul Epic, "
+                   "apoi apasă Enter aici.\n      (Ctrl+C anulează; instantaneul „înainte” "
+                   "rămâne.)",
+        "guard_busy": "Încă rulează:",
+        "guard_busy_hint": "Închide-le pentru un rezultat corect și apasă Enter, sau scrie 'go' și "
+                           "apasă Enter ca să continui oricum.",
+        "guard_cancel": "Anulat. Instantaneul „înainte” a rămas: {name}",
+        "guard_3": "[3/3] Iau instantaneul „după”…",
+        "guard_saved": "Raportul a fost salvat: sudo eac-snapshot report",
+        "lg_off": "verificările la actualizări sunt oprite (UPDATE_CHECK în {conf})",
+        "lg_busy": "altă verificare rulează deja",
+        "lg_wait_baseline": "încă nu există un instantaneu de referință; aștept să se oprească "
+                            "{game}",
+        "lg_space": "sărit: mai puțin de 300 MB liberi pentru instantanee",
+        "lg_baseline": "am luat instantaneul de referință ({what})",
+        "lg_change": "schimbare detectată ({what}); aștept să se stabilizeze{extra}",
+        "lg_change_game": " și să se oprească {game}",
+        "lg_running": "{game} rulează; verificarea se face după ce se oprește",
+        "lg_settle": "schimbare detectată; aștept să se stabilizeze",
+        "lg_result": "verificare {kind}: {na} critice, {nn} de știut{extra}",
+        "lg_result_report": " — raport {id}",
+        "lg_nochange": "nicio schimbare",
+        "lg_error": "eroare: {err}",
+        "files_changed": "fișiere schimbate",
+        "kind_update": "update",
+        "kind_session": "sesiune",
+        "kind_refresh": "periodică",
+        "kind_manual": "manuală",
+        "ch_fn": "Fortnite {a} → {b}",
+        "ch_fn_files": "fișierele Fortnite au fost actualizate ({v})",
+        "ch_fn_new": "Fortnite găsit: {path} ({v})",
+        "ch_fn_gone": "Fortnite nu mai e în {path}",
+        "ch_updated": "{what} actualizat: {path}",
+        "ch_new": "{what} nou: {path}",
+        "ch_removed": "{what} șters: {path}",
+        "what_launcher": "launcher",
+        "what_unit": "fișier de unitate Epic/EAC",
+        "what_eac": "binar Easy Anti-Cheat",
+        "what_runtime": "runtime Proton",
+        "ch_pkg": "pachetul {k} {a} → {b}",
+        "ch_pkg_new": "pachet instalat: {k} {v}",
+        "ch_pkg_gone": "pachet dezinstalat: {k}",
+        "ver_unknown": "versiune necunoscută",
+        "ver_missing": "fișierele jocului lipsesc",
+        "ss_fn": "Fortnite {v}",
+        "ss_fn_none": "Fortnite nu a fost găsit",
+        "ss_launchers": "{n} fișier(e) launcher",
+        "ss_pkgs": "{n} pachet(e) Epic",
+        "ss_units": "{n} fișier(e) de unitate Epic/EAC",
+        "st_title": "eac-snapshot {version} — verificări automate la actualizări",
+        "st_on": "Verificări la actualizări: PORNITE (la fiecare 5 minute și după fiecare sesiune "
+                 "Fortnite)",
+        "st_off": "Verificări la actualizări: OPRITE ({why}) — pornește-le: sudo eac-snapshot "
+                  "updates on",
+        "st_next": "  următoarea:  {when}",
+        "st_last": "  ultima:      {when}{res}",
+        "st_never": "niciodată",
+        "st_ago": "{when} (acum {span})",
+        "st_baseline": "  referință:   {name}, luat {when}",
+        "st_pending": "  în așteptare: schimbare văzută {when}; aștept să se stabilizeze și să se "
+                      "oprească jocul",
+        "st_watch": "Ce urmărește:",
+        "w_fn": "  Fortnite   {v}   ({path})",
+        "w_fn_none": "  Fortnite   negăsit — dacă e instalat, adaugă folderul lui în FORTNITE_DIRS "
+                     "din {conf}",
+        "w_launcher": "  Launcher   {path}",
+        "w_launcher_none": "  Launcher   negăsit — dacă e instalat, adaugă-l în LAUNCHER_PATHS din "
+                           "{conf}",
+        "w_eac": "  EAC        {path}",
+        "w_runtime": "  Proton     {path}: {names}",
+        "w_pkg": "  Pachet     {k} {v}",
+        "w_unit": "  Serviciu   {path}",
+        "st_recent": "Ultimele verificări:",
+        "st_line": "  {n:>2}. {when}  {kind:<9} {na} critice, {nn} de știut  {what}",
+        "st_read": "Citește unul: sudo eac-snapshot report [N]",
+        "span_s": "{n} s",
+        "span_m": "{n} min",
+        "span_h": "{n} h",
+        "span_d": "{n} zile",
+        "up_on": "Verificările la actualizări sunt PORNITE. La fiecare 5 minute o verificare "
+                 "ușoară caută schimbări la Epic, Fortnite și EAC; sistemul e comparat când se "
+                 "schimbă ceva și după fiecare sesiune Fortnite.",
+        "up_off": "Verificările la actualizări sunt OPRITE. Instantaneele și rapoartele au rămas.",
+        "up_no_units": "Unitățile eacm-updates nu sunt instalate. Rulează mai întâi instalatorul "
+                       "EAC Monitor.",
+        "up_usage": "Folosește: sudo eac-snapshot updates on|off",
+        "up_failed": "systemctl a eșuat: {err}",
+        "rp_none": "Nicio verificare cu constatări încă.",
+        "rp_bad": "Nu există raportul #{n} (vezi: sudo eac-snapshot report --list).",
+        "r_title": " EAC MONITOR — SCHIMBĂRI ÎN SISTEM {version}",
+        "r_check": " Verificarea {id}",
+        "r_reason": "Motiv:     {what}",
+        "r_more": "           {what}",
+        "r_before": "Înainte:   {name}  ({when}, kernel {kernel})",
+        "r_after": "După:      {name}  ({when}, kernel {kernel})",
+        "trig_update": "actualizare Epic Games / Fortnite",
+        "trig_session": "verificare după o sesiune Fortnite",
+        "trig_refresh": "verificare periodică",
+        "trig_manual": "comparație manuală",
+        "v_ok": "VERDICT: ✅ NIMIC SUSPECT — toate schimbările vin din actualizări de pachete sau "
+                "sunt de rutină.",
+        "v_ok_notable": "         {n} lucruri de știut sunt în secțiunea 2.",
+        "v_alert": "VERDICT: ⚠️  {n} SCHIMBĂRI CRITICE — vezi secțiunea 1.",
+        "v_alert_hint": "         Apar aici și schimbările făcute de tine. Dacă nu te așteptai la "
+                        "ele,\n         revino la starea anterioară (de exemplu cu Timeshift) și "
+                        "raportează ce ai găsit.",
+        "sec_crit": "1. SCHIMBĂRI CRITICE (privilegii, pornire automată, încredere, boot — fără "
+                    "update de pachet)",
+        "sec_notable": "2. DE ȘTIUT",
+        "sec_routine": "3. RUTINĂ (pe scurt)",
+        "sec_notes": "4. Note despre acoperire",
+        "sec_limits": "5. Ce NU poate vedea această verificare",
+        "none": " (niciuna)",
+        "more": "     … și încă {n} (folosește --all ca să vezi tot)",
+        "tag_epic": "[Epic/EAC]",
+        "rt_pkgfiles": " Fișiere schimbate de actualizări de pachete: {n} în {p} pachet(e)",
+        "rt_group": " {what}: {n}",
+        "rt_more": "     … și încă {n} (folosește --all)",
+        "rg_generated": "Cache-uri, indexuri și copii de rezervă regenerate",
+        "rg_upgraded": "Pachete actualizate",
+        "rg_removed": "Pachete dezinstalate",
+        "rg_files_removed": "Fișiere șterse",
+        "rg_unloaded": "Descărcate sau detașate",
+        "rg_closed": "Porturi care nu mai ascultă",
+        "rg_started": "Servicii pornite (din pachete)",
+        "rg_stopped": "Servicii oprite",
+        "rg_unit_state": "Schimbări de stare ale unităților",
+        "rg_new_unit": "Unități noi (neactivate)",
+        "rg_unit_removed": "Unități șterse",
+        "rg_root_proc": "Procese root noi (din pachete)",
+        "rg_ended": "Procese Epic/EAC încheiate",
+        "rg_systemd": "Programele eBPF proprii ale systemd",
+        "rg_other": "Alte schimbări de rutină",
+        "rg_monitor": "Încărcate de contoarele de firewall ale EAC Monitor",
+        "lim_intent": " • Vede schimbări, nu intenții: îți spune că a apărut un serviciu sau un "
+                      "program eBPF,\n   nu ce face.",
+        "lim_meta": " • /usr, /opt și /boot sunt comparate după mărime, timpi, proprietar și "
+                    "permisiuni (rapid),\n   nu după hash-ul conținutului. Orice schimbare de "
+                    "conținut schimbă ctime-ul fișierului.",
+        "lim_root": " • Ceva care rulează ca root ar putea modifica instantaneele. Pentru verificări "
+                    "importante\n   păstrează o copie în altă parte sau compară cu un "
+                    "instantaneu Timeshift.",
+        "lim_skip": " • Folderele mari de date (/var/lib/docker, /var/lib/flatpak, /var/log, "
+                    "/var/cache) și /home\n   sunt căutate după fișiere setuid doar cu --deep.",
+        "cat_boot": "boot/kernel",
+        "cat_ebpf": "eBPF",
+        "cat_modules": "module",
+        "cat_privileged": "privilegii",
+        "cat_network": "rețea",
+        "cat_services": "servicii",
+        "cat_processes": "procese",
+        "cat_packages": "pachete",
+        "cat_files": "fișiere",
+        "e_key": "+ cheie nouă de semnare a pachetelor, considerată de încredere: {k}",
+        "empty": "(gol)",
+        "w_ssh_keys": "stabilește cine se poate loga prin SSH în acest cont",
+        "w_ssh_cfg": "rulează sau schimbă comportamentul la fiecare conexiune SSH",
+        "w_autostart": "pornește automat pentru acest utilizator",
+        "w_env": "schimbă mediul fiecărei sesiuni",
+        "w_xlogin": "rulează la fiecare logare grafică",
+        "w_deleted_pkg": "aparține pachetului {pkg}, care e încă instalat și nu a fost actualizat",
+        "w_defence": "configurare de securitate ștearsă",
+        "w_accounts": "conturile de utilizator sau de grup s-au schimbat",
+        "w_efi": "fișierele de boot EFI s-au schimbat fără o actualizare a bootloader-ului",
+        "w_from_update": "din actualizarea pachetului {pkg}",
+        "w_owned_stale": "aparține pachetului {pkg}, care nu a fost actualizat",
+        "w_no_pkg": "nu vine din niciun pachet",
+        "w_modified": "fișier de pachet modificat, dar {pkg} nu a fost actualizat",
+        "w_belongs": "aparține pachetului {pkg}",
+        "w_langpkg": "instalat cu pip/npm/gem, nu cu managerul de pachete al sistemului",
+        "w_unowned": "nu aparține niciunui pachet",
+        "w_eac_own": "fișier propriu Easy Anti-Cheat (instalat și actualizat de launcher-ul Epic Games)",
+        "w_monitor_own": "fișier propriu EAC Monitor (se schimbă când actualizezi sau reconfigurezi EAC "
+                         "Monitor)",
+        "d_type": "tipul s-a schimbat: {a} → {b}",
+        "d_file": "fișier",
+        "d_symlink": "link simbolic",
+        "d_target": "link simbolic: {a} → {b}",
+        "d_perms": "permisiuni {a} → {b}",
+        "d_now_suid": "  (acum setuid/setgid!)",
+        "d_owner": "proprietar {a} → {b}",
+        "d_size": "conținut schimbat (mărime {a} → {b} octeți)",
+        "d_attrs": "atribute schimbate (rescris pe loc, xattr-uri sau număr de linkuri)",
+        "d_content": "conținut schimbat",
+        "d_more_lines": "… (încă {n} linii)",
+        "d_link_to": "link simbolic → {target}",
+        "d_sensitive": "(conținut nesalvat: fișier sensibil)",
+        "d_red_flag": "semnal de alarmă în liniile adăugate: {what}",
+        "e_bpf1": "program {type} „{name}”",
+        "e_bpfn": "programe {type} „{name}”",
+        "e_bpf_by": " (încărcat de: {who})",
+        "e_bpf_up": "+ {what} încărcat ({a} → {b})",
+        "e_bpf_down": "- {what} descărcat ({a} → {b})",
+        "d_bpf_hook": "se poate agăța în kernel ({type})",
+        "e_link_up": "+ link {type} atașat: {attach} ({prog})",
+        "e_link_down": "- link {type} detașat: {attach} ({prog})",
+        "e_mod_up": "+ modul de kernel încărcat: {name}",
+        "e_mod_down": "- modul de kernel descărcat: {name}",
+        "d_mod_unowned": "fișierul modulului nu aparține niciunui pachet",
+        "e_listen": "+ {proto} {ip}:{port} ascultă ({who}) — {where}",
+        "w_exposed": "accesibil din rețea",
+        "w_local": "doar local",
+        "e_unlisten": "- {proto} {ip}:{port} ({who}) nu mai ascultă",
+        "p_setuid": "setuid",
+        "p_setgid": "setgid",
+        "p_mode": "mod {m}",
+        "p_caps": "capabilități de fișier",
+        "p_owner": "proprietar {o}",
+        "d_before": "înainte: {what}",
+        "d_not_update": "nu vine dintr-o actualizare de pachet",
+        "e_priv": "{op} {path}: {what}",
+        "e_priv_gone": "- {path} nu mai e setuid și nu mai are capabilități",
+        "e_unit_new": "+ unitatea {name} ({state})",
+        "e_unit_state": "~ unitatea {name}: {a} → {b}",
+        "e_unit_gone": "- unitatea {name} a fost ștearsă",
+        "e_svc_up": "+ {name} rulează{path}",
+        "e_svc_down": "- {name} s-a oprit",
+        "d_eac_still": "Serviciul Epic/EAC încă rulează. EAC Linux v2 ar trebui să se oprească "
+                       "odată cu jocul.",
+        "d_unit_unowned": "fișierul unității nu aparține niciunui pachet",
+        "e_root_proc": "+ proces root: {exe} ({comm})",
+        "d_deleted_bin": "rulează un binar șters sau înlocuit (de obicei: actualizat, dar încă "
+                         "nerepornit)",
+        "d_exe_unowned": "executabilul nu aparține niciunui pachet",
+        "e_epic_proc": "+ proces Epic/EAC care rulează: {name} ({uid})",
+        "d_still_running": "încă rula când s-a luat instantaneul",
+        "e_epic_proc_end": "- proces Epic/EAC încheiat: {name}",
+        "n_lookup_cap": "{n} căi schimbate; doar primele {max} au fost verificate în managerul de "
+                        "pachete",
+        "n_no_pm": "niciun manager de pachete găsit: actualizările de pachete nu pot fi deosebite "
+                   "de alte schimbări",
+        "n_bpf_mismatch": "eBPF a fost colectat diferit în cele două instantanee ({a} / {b}): nu "
+                          "a fost comparat",
+        "n_deep": "doar unul dintre instantanee a folosit --deep: rezultatele setuid pentru /home "
+                  "pot diferi",
+        "n_no_systemctl": "systemctl lipsește: serviciile nu au fost verificate",
+        "n_no_systemd": "systemd nu rulează: serviciile pornite nu au fost verificate",
+        "n_bpftool_kernel": "bpftool are nevoie de uneltele pentru kernelul tău: sudo apt install "
+                            "linux-tools-{ver}",
+        "n_bpftool_failed": "bpftool a eșuat: {msg}",
+        "n_bpftool_missing": "bpftool nu e instalat (Ubuntu/Mint: linux-tools-{ver}, Fedora: "
+                             "bpftool, Arch: bpf)",
+        "n_bpf_limited": "eBPF: se văd doar programele ținute deschise de un proces; numele și "
+                         "punctele de atașare au nevoie de bpftool",
+        "n_home_failed": "folderul home al lui {user} nu a putut fi citit",
+        "n_raw": "{msg}",
+        "sm_fn_title": "🔄 Fortnite actualizat: {v}",
+        "sm_upd_title": "🔄 Actualizare Epic Games detectată",
+        "sm_alert_title": "⚠️ EAC Monitor: {n} schimbări critice în sistem",
+        "sm_ok_body": "{what} · 0 critice · {nn} de știut",
+        "sm_after_session": "găsite după ultima ta sesiune Fortnite",
+        "sm_periodic": "găsite la o verificare periodică",
+        "sm_epic_update": "găsite după o actualizare Epic Games / Fortnite",
+    },
+}
+
+LANG = "en"
+
+
+def detect_language(value="auto"):
+    value = (value or "auto").strip().lower()
+    if value in MSG:
+        return value
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        v = os.environ.get(var, "")
+        if v:
+            code = v.lower()[:2]
+            return code if code in MSG else "en"
+    return "en"
+
+
+def set_language(value):
+    global LANG
+    LANG = detect_language(value)
+    return LANG
+
+
+def t(msg_key, /, **kw):
+    s = MSG.get(LANG, {}).get(msg_key)
+    if s is None:
+        s = MSG["en"].get(msg_key, msg_key)
+    return s.format(**kw) if kw else s
+
+
+# ===================================================================== what is looked at
+# content-hashed; small text files are also copied so the report can show what changed
+HASH_DIRS = [
+    "/etc",
+    "/usr/local/bin", "/usr/local/sbin",
+    "/usr/lib/systemd/system", "/usr/lib/systemd/user",
+    "/usr/lib/systemd/system-generators", "/usr/lib/systemd/user-generators",
+    "/usr/lib/udev/rules.d", "/usr/lib/sysctl.d", "/usr/lib/modules-load.d",
+    "/usr/lib/modprobe.d", "/usr/lib/tmpfiles.d",
+    "/usr/share/polkit-1", "/usr/share/dbus-1/system.d",
+    "/usr/share/dbus-1/system-services", "/usr/share/keyrings",
+    "/var/spool/cron", "/root/.ssh",
+    "/lib/systemd/system", "/lib/udev/rules.d", "/lib/modprobe.d", "/lib/modules-load.d",
+]
+HASH_FILES = ["/root/.bashrc", "/root/.profile", "/root/.bash_profile", "/root/.zshrc"]
+# compared by type/mode/owner/size/mtime/ctime (fast)
+STAT_DIRS = [
+    "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/lib32", "/usr/lib64", "/usr/libx32",
+    "/usr/libexec", "/usr/games", "/usr/local", "/opt", "/boot", "/boot/efi",
+    "/bin", "/sbin", "/lib", "/lib32", "/lib64",   # only where /usr is not merged
+]
+# only searched for setuid/setgid files
+SUID_EXTRA_DIRS = ["/var", "/tmp", "/srv", "/root", "/dev/shm"]
+SUID_PRUNE = frozenset({"/var/lib/docker", "/var/lib/containers", "/var/lib/flatpak",
+                        "/var/lib/snapd", "/var/log", "/var/cache", "/var/lib/apt/lists"})
+# in every home folder, read with that user's own permissions
+HOME_FILES = [
+    ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".profile",
+    ".zshrc", ".zprofile", ".zshenv", ".zlogin",
+    ".xprofile", ".xsessionrc", ".xinitrc", ".pam_environment",
+    ".ssh/authorized_keys", ".ssh/authorized_keys2", ".ssh/rc", ".ssh/config",
+]
+HOME_DIRS = [
+    ".config/autostart", ".config/systemd/user", ".config/environment.d",
+    ".config/plasma-workspace/env", ".config/plasma-workspace/shutdown",
+    ".local/bin", ".local/share/applications",
+]
+
+# Anything matching this is tagged [Epic/EAC] and never summarised away as routine
+WATCH_RE = re.compile(
+    os.environ.get("EACM_WATCH",
+                   r"fortnite|easy.?anti.?cheat|epic.?games|(?<![a-z])(?:eac|epic)(?![a-z])"),
+    re.I)
+# EAC Monitor's own files and commands are not Epic activity
+SELF_RE = re.compile(r"eac-(?:snapshot|monitor|report)|eacm-", re.I)
+
+
+def is_watched(value):
+    return bool(value) and bool(WATCH_RE.search(value)) and not SELF_RE.search(value)
+
+
+def _rx(*parts):
+    return re.compile("|".join(f"(?:{p})" for p in parts))
+
+
+# never store the contents of these, only their hash
+SENSITIVE = _rx(
+    r"^/etc/g?shadow-?$", r"^/etc/security/opasswd$", r"^/etc/krb5\.keytab$",
+    r"^/etc/ipsec\.secrets$", r"^/etc/ssh/ssh_host_[^/]*_key$",
+    r"^/etc/(?:NetworkManager/system-connections|wpa_supplicant|wireguard|openvpn|ssl/private"
+    r"|letsencrypt)/",
+    r"^/etc/ppp/[^/]*secrets$", r"/\.ssh/id_[^/]*$", r"\.(?:key|pem|p12|pfx|keytab)$",
+    r"(?i:secret|credential)",
+)
+# privileges, persistence, trust and boot: critical unless a package update did it
+CRITICAL = _rx(
+    r"^/etc/sudoers(?:\.d/|$)", r"^/etc/polkit-1/", r"^/usr/share/polkit-1/rules\.d/",
+    r"^/etc/pam\.d/", r"^/etc/security/", r"^/etc/ld\.so\.preload$", r"^/etc/ld\.so\.conf(?:\.d/|$)",
+    r"^/etc/apt/(?:sources\.list|trusted\.gpg|keyrings/|preferences|apt\.conf\.d/)",
+    r"^/usr/share/keyrings/", r"^/etc/yum\.repos\.d/", r"^/etc/(?:dnf|zypp)/",
+    r"^/etc/pacman(?:\.conf$|\.d/)",
+    r"^/etc/systemd/", r"^/(?:usr/)?lib/systemd/(?:system|user)(?:-generators)?/",
+    r"^/etc/(?:modules$|modules-load\.d/|modprobe\.d/)", r"^/(?:usr/)?lib/(?:modules-load\.d|modprobe\.d)/",
+    r"^/etc/udev/rules\.d/", r"^/(?:usr/)?lib/udev/rules\.d/",
+    r"^/etc/cron", r"^/etc/anacrontab$", r"^/var/spool/cron/",
+    r"^/etc/(?:profile$|profile\.d/|environment$|bash\.bashrc$|zsh/)", r"^/etc/xdg/autostart/",
+    r"^/etc/(?:default/grub$|grub\.d/|kernel/cmdline$)",
+    r"^/etc/sysctl\.(?:conf$|d/)", r"^/usr/lib/sysctl\.d/",
+    r"^/etc/audit/", r"^/etc/apparmor(?:\.d)?/", r"^/etc/selinux/",
+    r"^/etc/ssh/sshd_config", r"^/etc/hosts$", r"^/etc/fstab$", r"^/etc/rc\.local$", r"^/etc/init\.d/",
+    r"^/etc/dbus-1/", r"^/usr/share/dbus-1/system\.d/",
+    r"^/usr/local/s?bin/", r"^/root/",
+)
+DEFENSIVE = _rx(r"^/etc/audit/", r"^/etc/apparmor", r"^/etc/selinux/", r"^/etc/ld\.so\.preload$")
+HOME_CRITICAL = [
+    (re.compile(r"^\.ssh/authorized_keys2?$"), "w_ssh_keys"),
+    (re.compile(r"^\.ssh/(?:rc|config)$"), "w_ssh_cfg"),
+    (re.compile(r"^\.config/(?:autostart|systemd/user|plasma-workspace)/"), "w_autostart"),
+    (re.compile(r"^(?:\.config/environment\.d/|\.pam_environment$)"), "w_env"),
+    (re.compile(r"^\.(?:xprofile|xsessionrc|xinitrc)$"), "w_xlogin"),
+]
+SUSPICIOUS_LINE = re.compile(
+    r"LD_PRELOAD|LD_LIBRARY_PATH|/dev/tcp/|\bbase64\s+(?:-d|--decode)|"
+    r"(?:curl|wget)\s[^|#]*\|\s*(?:ba|z)?sh\b|\bnc\s+-[a-z]*e\b|NOPASSWD", re.I)
+# regenerated by the system all the time
+NOISE = _rx(
+    r"^/etc/ld\.so\.cache$", r"^/etc/adjtime$", r"^/etc/mtab$", r"^/etc/\.pwd\.lock$",
+    r"^/etc/(?:passwd|group|shadow|gshadow|subuid|subgid)-$", r"^/etc/cups/", r"^/etc/ssl/certs/",
+    r"^/etc/machine-info$", r"^/etc/NetworkManager/system-connections/",
+    r"/__pycache__/", r"\.pyc$",
+    r"^/usr/lib/modules/[^/]+/modules\.", r"^/usr/lib/modules/[^/]+/updates/dkms/",
+    r"^/usr/lib/locale/locale-archive$", r"/loaders\.cache$", r"/giomodule\.cache$",
+    r"/immodules\.cache$", r"^/usr/lib/udev/hwdb\.bin$", r"^/usr/share/.*\.cache$",
+    r"^/boot/initrd\.img", r"^/boot/initramfs-", r"^/boot/grub2?/grubenv$",
+    r"\.(?:dpkg-(?:old|dist|new|bak|tmp)|ucf-(?:old|dist|new)|rpmnew|rpmsave|pacnew|pacsave)$",
+)
+USR_SYSTEM = re.compile(r"^/(?:usr/)?(?:bin|sbin|lib|lib32|lib64|libx32|libexec)/")
+LANG_PKGS = re.compile(r"/(?:site|dist)-packages/|/node_modules/|/gems/|/perl5?/")
+SECURITY_PKGS = re.compile(r"^(?:apparmor|auditd?|ufw|firewalld|selinux|fail2ban|clamav|rkhunter|"
+                           r"aide|lynis)")
+KERNEL_PKGS = re.compile(r"^(?:linux-(?:image|modules|generic|signed)|kernel(?:-core|-modules)?$|"
+                         r"linux$|linux-zen$|linux-lts$)")
+BOOTLOADER_PKGS = re.compile(r"^(?:grub|shim|systemd-boot|sbsigntool)")
+POWERFUL_BPF = {"lsm", "kprobe", "tracing", "tracepoint", "raw_tracepoint",
+                "raw_tracepoint_writable", "perf_event", "struct_ops", "ext", "syscall"}
+POWERFUL_LINKS = {"tracing", "kprobe_multi", "uprobe_multi", "perf_event", "raw_tracepoint",
+                  "struct_ops", "kprobe", "uprobe"}
+BPF_TYPE_NAMES = [
+    "unspec", "socket_filter", "kprobe", "sched_cls", "sched_act", "tracepoint", "xdp",
+    "perf_event", "cgroup_skb", "cgroup_sock", "lwt_in", "lwt_out", "lwt_xmit", "sock_ops",
+    "sk_skb", "cgroup_device", "sk_msg", "raw_tracepoint", "cgroup_sock_addr", "lwt_seg6local",
+    "lirc_mode2", "sk_reuseport", "flow_dissector", "cgroup_sysctl", "raw_tracepoint_writable",
+    "cgroup_sockopt", "tracing", "struct_ops", "ext", "lsm", "sk_lookup", "syscall", "netfilter",
+]
+SYSCTLS = [
+    "kernel.kexec_load_disabled", "kernel.yama.ptrace_scope", "kernel.unprivileged_bpf_disabled",
+    "kernel.kptr_restrict", "kernel.dmesg_restrict", "kernel.perf_event_paranoid",
+    "kernel.modules_disabled", "kernel.randomize_va_space", "net.core.bpf_jit_harden",
+    "kernel.tainted",
+]
+# a running game means: no snapshot now (no disk activity mid-match; EAC must stop first)
+GAME_RE = re.compile(r"fortnite(?:client|launcher)|fortnite[^ /\\]*\.exe", re.I)
+EPIC_APP_RE = re.compile(r"epic.?games|easy.?anti.?cheat", re.I)
+# kernel modules that EAC Monitor's own nftables counters load during a session
+NFT_MODULES = {"nf_tables", "nfnetlink", "nft_counter", "nft_limit", "nft_log", "nft_socket",
+               "nf_socket_ipv4", "nf_socket_ipv6", "nf_log_syslog", "nf_log_common",
+               "nf_log_ipv4", "nf_log_ipv6", "nf_defrag_ipv4", "nf_defrag_ipv6"}
+SKIP_DIRS = {"drive_c", "dosdevices", "node_modules", "pfx", "compatdata", "shadercache"}
+FORTNITE_EXE = ("FortniteGame", "Binaries", "Win64", "FortniteClient-Win64-Shipping.exe")
+FORTNITE_GLOBS = ("/mnt/*/Games", "/mnt/*/Epic*", "/media/*/*/Games", "/opt/Epic*", "/opt/epic*")
+FORTNITE_VER_RE = re.compile(r"\+\+Fortnite\+Release-[0-9.]+-CL-[0-9]+")
+PRODUCT_VER_RE = re.compile(r"ProductVersion\x00+([^\x00]{1,100})\x00")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+CAT_ORDER = ["cat_boot", "cat_ebpf", "cat_modules", "cat_privileged", "cat_network", "cat_services",
+             "cat_processes", "cat_packages", "cat_files"]
+
+
+# ===================================================================== helpers
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def clean(s, limit=400):
+    """Neutralise control characters so crafted names or file contents cannot forge report
+    lines or send escape sequences to a terminal."""
+    s = _CTRL_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", str(s))
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def notify_safe(s):
+    """Notification servers may interpret markup in the body: neutralise it."""
+    return s.replace("\n", " ").replace("\r", " ").replace("<", "‹").replace(">", "›") \
+            .replace("&", "+")
+
+
+def to_int(v, default=None):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def is_yes(v):
+    return str(v).strip().lower() in ("yes", "da", "1", "true", "on")
+
+
+ENV_C = dict(os.environ, LC_ALL="C", LANG="C")
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def run(cmd, timeout=300, preexec=None, env=None):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                           env=env or ENV_C, preexec_fn=preexec)
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError) as e:
+        return 127, "", str(e)
+
+
+def read_text(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def real_dir(p):
+    """A folder reached without any symlink (on merged-/usr systems /lib/x and /usr/lib/x are
+    the same folder and must not be scanned twice)."""
+    return os.path.isdir(p) and os.path.realpath(p) == os.path.abspath(p)
+
+
+def chunks(seq, n):
+    for i in range(0, len(seq), n):
+        yield seq[i:i + n]
+
+
+def pids():
+    try:
+        return [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return []
+
+
+def write_json(path, obj, mode=0o600):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1, sort_keys=True)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def fingerprint(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return f"{st.st_size}:{st.st_mtime_ns}"
+
+
+def fmt_ts(ts, fmt="%Y-%m-%d %H:%M"):
+    return time.strftime(fmt, time.localtime(ts))
+
+
+def human_users():
+    seen, users = set(), []
+    for pw in pwd.getpwall():
+        if pw.pw_name in seen:
+            continue
+        if 1000 <= pw.pw_uid < 60000 and not pw.pw_shell.endswith(("nologin", "false")) \
+                and real_dir(pw.pw_dir):
+            seen.add(pw.pw_name)
+            users.append(pw)
+    return users
+
+
+def demote(pw):
+    def f():
+        os.setgroups([])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+    return f
+
+
+def user_env(pw):
+    return {"LC_ALL": "C", "LANG": "C", "HOME": pw.pw_dir, "USER": pw.pw_name,
+            "LOGNAME": pw.pw_name, "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": f"/run/user/{pw.pw_uid}"}
+
+
+def walk(root, prune=frozenset(), xdev=True, max_depth=None):
+    """Yield (path, lstat) for regular files and symlinks under root. Never follows symlinks."""
+    try:
+        st0 = os.lstat(root)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st0.st_mode):
+        if stat.S_ISREG(st0.st_mode) or stat.S_ISLNK(st0.st_mode):
+            yield root, st0
+        return
+    dev = st0.st_dev
+    stack = [(root, 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                p = e.path
+                if "\n" in p or "\t" in p:
+                    continue
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                m = st.st_mode
+                if stat.S_ISDIR(m):
+                    if p in prune or (xdev and st.st_dev != dev):
+                        continue
+                    if max_depth is None or depth < max_depth:
+                        stack.append((p, depth + 1))
+                elif stat.S_ISREG(m) or stat.S_ISLNK(m):
+                    yield p, st
+
+
+def dir_fingerprint(path, depth=1):
+    if not os.path.isdir(path):
+        return "none"
+    h = hashlib.sha256()
+    for p, st in sorted(walk(path, xdev=False, max_depth=depth - 1), key=lambda x: x[0]):
+        h.update(f"{p}\0{st.st_size}\0{st.st_mtime_ns}\n".encode("utf-8", "replace"))
+    return h.hexdigest()[:16]
+
+
+def file_value(p, st, want_content):
+    """Fingerprint of one file: (value, text content or None)."""
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return "l:" + os.readlink(p), None
+        except OSError:
+            return "l:?", None
+    head = f"f:{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}"
+    if st.st_size > HASH_MAX:
+        return f"{head}:size={st.st_size},mtime={st.st_mtime_ns}", None
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return head + ":unreadable", None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return head + ":not-regular", None
+            h = hashlib.sha256()
+            keep = want_content and st.st_size <= COPY_MAX
+            buf = []
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+                if keep:
+                    buf.append(b)
+        content = None
+        if keep:
+            data = b"".join(buf)
+            if len(data) <= COPY_MAX and b"\0" not in data:
+                try:
+                    content = data.decode("utf-8")
+                except UnicodeDecodeError:
+                    content = None
+        return head + ":" + h.hexdigest(), content
+    except OSError:
+        return head + ":unreadable", None
+
+
+# ===================================================================== config
+def load_conf():
+    conf = dict(DEFAULT_CONF)
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return conf
+
+
+def save_conf_value(key, value):
+    try:
+        with open(CONF_FILE, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    out, done = [], False
+    for line in lines:
+        if not line.lstrip().startswith("#") and line.split("=", 1)[0].strip() == key:
+            out.append(f'{key}="{value}"')
+            done = True
+        else:
+            out.append(line)
+    if not done:
+        out.append(f'{key}="{value}"')
+    with open(CONF_FILE, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+
+
+def conf_paths(conf, key):
+    return [p.strip() for p in conf.get(key, "").split(":") if p.strip()]
+
+
+def user_gid(conf):
+    try:
+        return pwd.getpwnam(conf.get("USER", "")).pw_gid
+    except KeyError:
+        return 0
+
+
+# ===================================================================== collectors
+def collect_packages(errors):
+    pk = {}
+    if have("dpkg-query"):
+        rc, out, err = run(["dpkg-query", "-W", "-f",
+                            "${db:Status-Abbrev}\t${binary:Package}\t${Version}\n"])
+        for line in out.splitlines():
+            f = line.split("\t")
+            if len(f) == 3 and len(f[0]) >= 2 and f[0][1] not in "nc":
+                pk["deb/" + f[1]] = f[2]
+    if have("rpm"):
+        rc, out, err = run(["rpm", "-qa", "--qf", "%{NAME}\t%{ARCH}\t%{VERSION}-%{RELEASE}\n"])
+        for line in out.splitlines():
+            f = line.split("\t")
+            if len(f) == 3:
+                if f[0] == "gpg-pubkey":
+                    pk["rpm/gpg-pubkey-" + f[2]] = f[2]
+                else:
+                    pk[f"rpm/{f[0]}.{f[1]}"] = f[2]
+    if have("pacman"):
+        rc, out, err = run(["pacman", "-Q"])
+        for line in out.splitlines():
+            f = line.split()
+            if len(f) == 2:
+                pk["pac/" + f[0]] = f[1]
+    if have("flatpak"):
+        cols = ["--columns=application,branch,version"]
+        rc, out, err = run(["flatpak", "list", "--system"] + cols)
+        for line in out.splitlines():
+            f = line.split("\t")
+            if f and f[0]:
+                pk[f"flatpak/system/{f[0]}//{f[1] if len(f) > 1 else ''}"] = f[2] if len(f) > 2 else ""
+        for pw in human_users():
+            rc, out, err = run(["flatpak", "list", "--user"] + cols, preexec=demote(pw),
+                               env=user_env(pw))
+            for line in out.splitlines():
+                f = line.split("\t")
+                if f and f[0]:
+                    pk[f"flatpak/{pw.pw_name}/{f[0]}//{f[1] if len(f) > 1 else ''}"] = \
+                        f[2] if len(f) > 2 else ""
+    if have("snap"):
+        rc, out, err = run(["snap", "list"])
+        for line in out.splitlines()[1:]:
+            f = line.split()
+            if len(f) >= 3:
+                pk["snap/" + f[0]] = f"{f[1]} (r{f[2]})"
+    if not pk:
+        errors.append(["n_no_pm", {}])
+    return pk
+
+
+def pkg_base(key):
+    kind, _, name = key.partition("/")
+    if kind == "deb":
+        return name.split(":")[0]
+    if kind == "rpm":
+        return name if name.startswith("gpg-pubkey") else name.rsplit(".", 1)[0]
+    if kind == "pac":
+        return name
+    return None
+
+
+def _systemctl_show(base_cmd, units):
+    """unit -> FragmentPath"""
+    res = {}
+    for part in chunks(units, 200):
+        rc, out, err = run(base_cmd + ["show", "-p", "Id", "-p", "FragmentPath", "--"] + part)
+        for block in out.split("\n\n"):         # one block per unit; property order not fixed
+            props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            if props.get("Id"):
+                res[props["Id"]] = props.get("FragmentPath", "")
+    return res
+
+
+def collect_units(errors):
+    units, services = {}, {}
+    if not have("systemctl"):
+        errors.append(["n_no_systemctl", {}])
+        return units, services
+    rc, out, err = run(["systemctl", "list-unit-files", "--no-legend", "--no-pager"])
+    if rc != 0 or not out.strip():
+        rc, out, err = run(["systemctl", "--root=/", "list-unit-files", "--no-legend", "--no-pager"])
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 2:
+            units["system/" + f[0]] = f[1]
+    rc, out, err = run(["systemctl", "--global", "list-unit-files", "--no-legend", "--no-pager"])
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) >= 2:
+            units["user-global/" + f[0]] = f[1]
+    if not os.path.isdir("/run/systemd/system"):
+        errors.append(["n_no_systemd", {}])
+        return units, services
+    lst = ["list-units", "--type=service", "--state=running", "--no-legend", "--plain", "--no-pager"]
+    rc, out, err = run(["systemctl"] + lst)
+    names = [line.split()[0] for line in out.splitlines() if line.split()]
+    frag = _systemctl_show(["systemctl"], names)
+    for n in names:
+        services["system/" + n] = frag.get(n, "")
+    for pw in human_users():
+        base = ["systemctl", "--user", f"--machine={pw.pw_name}@"]
+        rc, out, err = run(base + lst, timeout=30)
+        if rc != 0:
+            continue
+        unames = [line.split()[0] for line in out.splitlines() if line.split()]
+        frag = _systemctl_show(base, unames)
+        for n in unames:
+            services[f"user:{pw.pw_name}/{n}"] = frag.get(n, "")
+    return units, services
+
+
+def collect_modules():
+    return {line.split()[0]: "" for line in read_text("/proc/modules").splitlines() if line.split()}
+
+
+def collect_bpf(errors):
+    progs, links = {}, {}
+    if have("bpftool"):
+        rc, out, err = run(["bpftool", "-j", "prog", "show"])
+        plist = None
+        if rc == 0:
+            try:
+                plist = json.loads(out or "[]")
+            except ValueError:
+                plist = None
+        if isinstance(plist, list):
+            names = {}
+            for p in plist:
+                ty, n, tag = str(p.get("type", "?")), str(p.get("name", "")), str(p.get("tag", ""))
+                names[p.get("id")] = (ty, n)
+                e = progs.setdefault(f"{ty}|{n}|{tag}", {"count": 0, "owners": []})
+                e["count"] += 1
+                for x in p.get("pids", None) or []:
+                    c = str(x.get("comm", ""))
+                    if c and c not in e["owners"]:
+                        e["owners"].append(c)
+            rc, out, err = run(["bpftool", "-j", "link", "show"])
+            try:
+                llist = json.loads(out or "[]") if rc == 0 else []
+            except ValueError:
+                llist = []
+            for link in llist if isinstance(llist, list) else []:
+                lt = str(link.get("type", "?"))
+                attach = str(link.get("attach_type") or link.get("tp_name") or
+                             link.get("func_name") or "")
+                if link.get("target_btf_id"):
+                    attach += f"#btf{link.get('target_btf_id')}"
+                pt, pn = names.get(link.get("prog_id"), ("?", "?"))
+                k = f"{lt}|{attach}|{pt}:{pn}"
+                links[k] = links.get(k, 0) + 1
+            return "bpftool", progs, links
+        if "not found for kernel" in err:     # Ubuntu/Mint wrapper without the kernel's tools
+            errors.append(["n_bpftool_kernel", {"ver": os.uname().release}])
+        else:
+            errors.append(["n_bpftool_failed",
+                           {"msg": (err.strip().splitlines() or ["?"])[0][:120]}])
+    # without bpftool: programs held open by processes (/proc/*/fdinfo)
+    seen = set()
+    for pid in pids():
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        comm = None
+        for fd in fds:
+            try:
+                if os.readlink(f"{fd_dir}/{fd}") != "anon_inode:bpf-prog":
+                    continue
+            except OSError:
+                continue
+            info = read_text(f"/proc/{pid}/fdinfo/{fd}")
+            m_t = re.search(r"^prog_type:\s*(\d+)", info, re.M)
+            m_tag = re.search(r"^prog_tag:\s*(\w+)", info, re.M)
+            m_id = re.search(r"^prog_id:\s*(\d+)", info, re.M)
+            if not m_t:
+                continue
+            key = m_id.group(1) if m_id else f"{pid}/{fd}"
+            if comm is None:
+                comm = read_text(f"/proc/{pid}/comm").strip()
+            n = int(m_t.group(1))
+            tname = BPF_TYPE_NAMES[n] if n < len(BPF_TYPE_NAMES) else f"type{n}"
+            e = progs.setdefault(f"{tname}|?|{m_tag.group(1) if m_tag else '?'}",
+                                 {"count": 0, "owners": []})
+            if key not in seen:
+                seen.add(key)
+                e["count"] += 1
+            if comm and comm not in e["owners"]:
+                e["owners"].append(comm)
+    if not have("bpftool"):
+        errors.append(["n_bpftool_missing", {"ver": os.uname().release}])
+    errors.append(["n_bpf_limited", {}])
+    return "fdinfo", progs, links
+
+
+def hex_ip(h):
+    try:
+        b = bytes.fromhex(h)
+        if len(b) == 4:
+            return socket.inet_ntop(socket.AF_INET, b[::-1])
+        if len(b) == 16:
+            return socket.inet_ntop(socket.AF_INET6,
+                                    b"".join(b[i:i + 4][::-1] for i in range(0, 16, 4)))
+    except (ValueError, OSError):
+        pass
+    return h
+
+
+def is_loopback(ip):
+    return ip.startswith("127.") or ip == "::1" or ip.startswith("::ffff:127.")
+
+
+def collect_listening():
+    owner = {}
+    for pid in pids():
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        comm = None
+        for fd in fds:
+            try:
+                target = os.readlink(f"{fd_dir}/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:["):
+                if comm is None:
+                    comm = read_text(f"/proc/{pid}/comm").strip() or "?"
+                owner.setdefault(target[8:-1], set()).add(comm)
+    try:
+        lo, hi = (int(x) for x in read_text("/proc/sys/net/ipv4/ip_local_port_range").split())
+    except ValueError:
+        lo, hi = 32768, 60999
+    res = {}
+    for proto, want in (("tcp", "0A"), ("tcp6", "0A"), ("udp", "07"), ("udp6", "07")):
+        for line in read_text("/proc/net/" + proto).splitlines()[1:]:
+            f = line.split()
+            if len(f) < 10 or f[3] != want:
+                continue
+            lip, lport = f[1].rsplit(":", 1)
+            _, rport = f[2].rsplit(":", 1)
+            port = int(lport, 16)
+            if port == 0:
+                continue
+            if proto.startswith("udp") and (int(rport, 16) != 0 or lo <= port <= hi):
+                continue
+            p = "ephemeral" if lo <= port <= hi else str(port)
+            who = ",".join(sorted(owner.get(f[9], {"?"})))
+            res[f"{proto}|{hex_ip(lip)}|{p}|{who}"] = ""
+    return res
+
+
+def _ancestors():
+    s, pid = set(), os.getpid()
+    while pid > 1:
+        s.add(str(pid))
+        m = re.search(r"^PPid:\s*(\d+)", read_text(f"/proc/{pid}/status"), re.M)
+        if not m:
+            break
+        pid = int(m.group(1))
+    return s
+
+
+def collect_procs():
+    root, watched = {}, {}
+    skip = _ancestors()
+    for pid in pids():
+        m = re.search(r"^Uid:\s*(\d+)\s+(\d+)", read_text(f"/proc/{pid}/status"), re.M)
+        if not m:
+            continue
+        euid = int(m.group(2))
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue            # kernel thread, zombie, or gone
+        comm = read_text(f"/proc/{pid}/comm").strip()
+        if euid == 0:
+            root.setdefault(exe, comm)
+        if pid in skip:
+            continue
+        cmd = read_text(f"/proc/{pid}/cmdline").replace("\0", " ").strip()
+        if is_watched(exe) or is_watched(comm) or is_watched(cmd):
+            watched[f"{comm} | {exe}"] = f"uid {euid}"
+    return root, watched
+
+
+def secure_boot_state():
+    d = "/sys/firmware/efi/efivars"
+    if not os.path.isdir("/sys/firmware/efi"):
+        return "legacy BIOS (no EFI)"
+    try:
+        for f in os.listdir(d):
+            if f.startswith("SecureBoot-"):
+                with open(os.path.join(d, f), "rb") as fh:
+                    data = fh.read()
+                if len(data) >= 5:
+                    return "enabled" if data[4] == 1 else "disabled"
+    except OSError:
+        pass
+    return "unknown"
+
+
+def collect_posture():
+    p = {"kernel": os.uname().release, "cmdline": read_text("/proc/cmdline").strip()}
+    lk = read_text("/sys/kernel/security/lockdown").strip()
+    m = re.search(r"\[(\w+)\]", lk)
+    p["lockdown"] = m.group(1) if m else (lk or "unavailable")
+    p["lsm"] = read_text("/sys/kernel/security/lsm").strip() or "unavailable"
+    p["secure_boot"] = secure_boot_state()
+    p["module_sig_enforce"] = read_text("/sys/module/module/parameters/sig_enforce").strip() or "n/a"
+    tpm = "/sys/class/tpm/tpm0"
+    p["tpm"] = (f"present (v{read_text(tpm + '/tpm_version_major').strip()})"
+                if os.path.exists(tpm) else "absent")
+    try:
+        p["iommu_groups"] = str(len(os.listdir("/sys/kernel/iommu_groups")))
+    except OSError:
+        p["iommu_groups"] = "0"
+    p["apparmor"] = read_text("/sys/module/apparmor/parameters/enabled").strip() or "n/a"
+    p["selinux_enforce"] = read_text("/sys/fs/selinux/enforce").strip() or "n/a"
+    for k in SYSCTLS:
+        p["sysctl " + k] = read_text("/proc/sys/" + k.replace(".", "/")).strip() or "n/a"
+    return p
+
+
+def collect_files(deep):
+    files, stats, priv, contents = {}, {}, {}, {}
+    hash_roots = [d for d in HASH_DIRS if real_dir(d)]
+    prune = frozenset(hash_roots)
+
+    def check_priv(p, st, caps=True):
+        if not stat.S_ISREG(st.st_mode):
+            return
+        v = []
+        if st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            v.append(f"mode={stat.S_IMODE(st.st_mode):o}")
+        if caps:
+            try:
+                v.append("caps=" + os.getxattr(p, "security.capability", follow_symlinks=False).hex())
+            except OSError:
+                pass
+        if v:
+            priv[p] = " ".join(v) + f" owner={st.st_uid}:{st.st_gid}"
+
+    for root in hash_roots + [f for f in HASH_FILES if os.path.lexists(f)]:
+        for p, st in walk(root):
+            val, content = file_value(p, st, not SENSITIVE.search(p))
+            files[p] = val
+            if content is not None:
+                contents[p] = content
+            check_priv(p, st)
+    for root in [d for d in STAT_DIRS if real_dir(d)]:
+        for p, st in walk(root, prune):
+            if stat.S_ISLNK(st.st_mode):
+                try:
+                    stats[p] = "l:" + os.readlink(p)
+                except OSError:
+                    stats[p] = "l:?"
+            else:
+                stats[p] = (f"f:{stat.S_IMODE(st.st_mode):o}:{st.st_uid}:{st.st_gid}:"
+                            f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}")
+            check_priv(p, st)
+    for root in SUID_EXTRA_DIRS + (["/home"] if deep else []):
+        if real_dir(root):
+            for p, st in walk(root, frozenset() if deep else SUID_PRUNE):
+                check_priv(p, st, caps=False)
+    return files, stats, priv, contents
+
+
+def _collect_home(home):
+    files, contents = {}, {}
+    for rel in HOME_FILES + HOME_DIRS:
+        root = os.path.join(home, rel)
+        try:
+            st0 = os.lstat(root)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st0.st_mode) and rel in HOME_FILES:
+            # dotfile managers use symlinks; this runs as the user, so following them is safe
+            try:
+                target = os.readlink(root)
+                st1 = os.stat(root)
+            except OSError:
+                files[root] = "l:?"
+                continue
+            if stat.S_ISREG(st1.st_mode):
+                val, content = file_value(os.path.realpath(root), st1, not SENSITIVE.search(root))
+                files[root] = f"l:{target} => {val}"
+                if content is not None:
+                    contents[root] = content
+                continue
+        for p, st in walk(root, xdev=False, max_depth=4):
+            val, content = file_value(p, st, not SENSITIVE.search(p))
+            files[p] = val
+            if content is not None:
+                contents[p] = content
+    return [files, contents]
+
+
+def collect_home_as(pw, errors):
+    """Read a home folder with that user's permissions, so links planted there cannot make
+    root read files the user could not."""
+    if os.geteuid() != 0:
+        return _collect_home(pw.pw_dir) if pw.pw_uid == os.geteuid() else ({}, {})
+    sys.stdout.flush()
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.close(r)
+            os.setgroups([])
+            os.setgid(pw.pw_gid)
+            os.setuid(pw.pw_uid)
+            data = json.dumps(_collect_home(pw.pw_dir)).encode()
+            with os.fdopen(w, "wb") as f:
+                f.write(data)
+            code = 0
+        except BaseException:   # noqa: BLE001 — the child must never return into the caller
+            pass
+        finally:
+            os._exit(code)
+    os.close(w)
+    with os.fdopen(r, "rb") as f:
+        data = f.read()
+    _, status = os.waitpid(pid, 0)
+    if status != 0 or not data:
+        errors.append(["n_home_failed", {"user": pw.pw_name}])
+        return {}, {}
+    files, contents = json.loads(data.decode("utf-8"))
+    return files, contents
+
+
+# ===================================================================== snapshot storage
+class Fatal(Exception):
+    pass
+
+
+def ensure_dir(path, create=True):
+    """Snapshots must live in a real folder owned by root that nobody else can write."""
+    if not os.path.lexists(path):
+        if not create:
+            raise Fatal(t("no_snapshots"))
+        os.makedirs(path, mode=0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise Fatal(t("dir_not_dir", path=path))
+    if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
+        raise Fatal(t("dir_unsafe", path=path))
+    pst = os.stat(os.path.dirname(os.path.abspath(path)))
+    if os.geteuid() == 0 and (pst.st_uid != 0 or (pst.st_mode & 0o002 and not pst.st_mode & stat.S_ISVTX)):
+        raise Fatal(t("dir_parent_unsafe", path=path))
+    return path
+
+
+def _write_gz(path, obj):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6) as gz:
+        gz.write(json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+
+
+def _read_gz(path):
+    with gzip.open(path, "rb") as gz:
+        return json.loads(gz.read().decode("utf-8"))
+
+
+def list_snapshots(snapdir):
+    try:
+        names = os.listdir(snapdir)
+    except OSError:
+        return []
+    return sorted(n for n in names if NAME_RE.match(n)
+                  and os.path.isfile(os.path.join(snapdir, n, "snapshot.json.gz")))
+
+
+def resolve(snapdir, name):
+    names = list_snapshots(snapdir)
+    if name in names:
+        return name
+    hits = [n for n in names if name in n]
+    if not hits:
+        raise Fatal(t("no_match", name=name))
+    return hits[-1]
+
+
+def load(snapdir, name):
+    snap = _read_gz(os.path.join(snapdir, name, "snapshot.json.gz"))
+    if snap.get("format") != FORMAT:
+        raise Fatal(t("bad_format", name=name))
+    cpath = os.path.join(snapdir, name, "contents.json.gz")
+    snap["_contents"] = _read_gz(cpath) if os.path.exists(cpath) else {}
+    return snap
+
+
+def take(snapdir, label=None, deep=False, quiet=False, suffix=None):
+    ensure_dir(snapdir)
+    now = dt.datetime.now()
+    name = now.strftime("%Y%m%d-%H%M%S") + (f"-{suffix}" if suffix else "") + (f"-{label}" if label else "")
+    base, i = name, 2
+    while os.path.exists(os.path.join(snapdir, name)):
+        name, i = f"{base}-{i}", i + 1
+    errors = []
+    t0 = time.time()
+
+    def step(key, fn):
+        if not quiet:
+            print("  %-28s" % (t(key) + "…"), end="", flush=True)
+        t1 = time.time()
+        res = fn()
+        if not quiet:
+            print(t("step_done", secs=f"{time.time() - t1:.1f}"))
+        return res
+
+    snap = {"format": FORMAT}
+    snap["packages"] = step("step_packages", lambda: collect_packages(errors))
+    snap["units"], snap["services"] = step("step_services", lambda: collect_units(errors))
+    snap["modules"] = step("step_modules", collect_modules)
+    snap["bpf_source"], snap["bpf_progs"], snap["bpf_links"] = step("step_bpf", lambda: collect_bpf(errors))
+    snap["listening"] = step("step_ports", collect_listening)
+    snap["root_procs"], snap["watched_procs"] = step("step_procs", collect_procs)
+    snap["posture"] = step("step_posture", collect_posture)
+    files, stats, priv, contents = step("step_files", lambda: collect_files(deep))
+    snap["files"], snap["stat"], snap["privileged"] = files, stats, priv
+
+    def homes():
+        h = {}
+        for pw in human_users():
+            f, c = collect_home_as(pw, errors)
+            h.update(f)
+            contents.update(c)
+        return h
+    snap["home"] = step("step_homes", homes)
+    m = re.search(r'^PRETTY_NAME="?([^"\n]*)', read_text("/etc/os-release"), re.M)
+    snap["meta"] = {
+        "name": name, "label": label or "", "created": now.isoformat(timespec="seconds"),
+        "host": socket.gethostname(), "kernel": os.uname().release,
+        "distro": m.group(1) if m else "?", "tool_version": VERSION, "deep": deep,
+        "duration_s": round(time.time() - t0, 1),
+    }
+    snap["errors"] = errors
+    path = os.path.join(snapdir, name)
+    os.mkdir(path, 0o700)
+    _write_gz(os.path.join(path, "snapshot.json.gz"), snap)
+    _write_gz(os.path.join(path, "contents.json.gz"), contents)
+    if not quiet:
+        size = sum(os.path.getsize(os.path.join(path, f)) for f in os.listdir(path))
+        print("  " + t("saved", name=name, files=len(files) + len(stats) + len(snap["home"]),
+                       mb=f"{size / 1e6:.1f}", secs=f"{time.time() - t0:.1f}"))
+        for key, kw in errors:
+            print("  " + t("note", msg=t(key, **kw)))
+    return name
+
+
+# ===================================================================== package ownership
+def alt_usr(p):
+    """dpkg may know a file as /lib/x instead of /usr/lib/x (merged /usr), or the other way."""
+    m = re.match(r"^/usr/(bin|sbin|lib|lib32|lib64|libx32)/(.*)$", p)
+    if m:
+        return f"/{m.group(1)}/{m.group(2)}"
+    m = re.match(r"^/(bin|sbin|lib|lib32|lib64|libx32)/(.*)$", p)
+    if m:
+        return f"/usr/{m.group(1)}/{m.group(2)}"
+    return None
+
+
+class Owners:
+    """path -> set of owning packages; set() = no package owns it; None = cannot tell."""
+
+    def __init__(self):
+        self.backend = ("dpkg" if have("dpkg-query") else "rpm" if have("rpm")
+                        else "pacman" if have("pacman") else None)
+        self.cache = {}
+
+    def lookup(self, paths):
+        todo = [p for p in dict.fromkeys(paths) if p not in self.cache][:LOOKUP_MAX]
+        if not todo or not self.backend:
+            return
+        found = getattr(self, "_" + self.backend)(todo)
+        for p in todo:
+            self.cache[p] = found.get(p, set())
+
+    def get(self, p):
+        return self.cache.get(p) if self.backend else None
+
+    def _dpkg(self, paths):
+        res = {}
+
+        def esc(p):
+            return re.sub(r"([\\*?\[])", r"\\\1", p)
+
+        todo = list(paths)
+        for attempt in (0, 1):
+            query = {}
+            for p in todo:
+                q = p if attempt == 0 else alt_usr(p)
+                if q:
+                    query[q] = p
+            for part in chunks(list(query), 500):
+                rc, out, err = run(["dpkg-query", "-S"] + [esc(q) for q in part], timeout=600)
+                for line in out.splitlines():
+                    if line.startswith("diversion ") or ": /" not in line:
+                        continue
+                    pk, rest = line.split(": /", 1)
+                    orig = query.get("/" + rest)
+                    if orig:
+                        res.setdefault(orig, set()).update(x.strip() for x in pk.split(","))
+            todo = [p for p in todo if p not in res]
+            if not todo:
+                break
+        return res
+
+    def _rpm(self, paths):
+        res = {}
+        for part in chunks(paths, 300):
+            rc, out, err = run(["rpm", "-qf", "--qf", "%{NAME}\n"] + part, timeout=600)
+            lines = out.splitlines()
+            if len(lines) == len(part):
+                for p, line in zip(part, lines):
+                    if " not owned " not in line and not line.startswith("error"):
+                        res[p] = {line.strip()}
+            else:   # a file owned by several packages broke the 1:1 mapping
+                for p in part:
+                    rc, out, err = run(["rpm", "-qf", "--qf", "%{NAME}\n", p])
+                    if rc == 0:
+                        res[p] = {x.strip() for x in out.splitlines() if x.strip()}
+        return res
+
+    def _pacman(self, paths):
+        res = {}
+        for part in chunks(paths, 300):
+            rc, out, err = run(["pacman", "-Qo"] + part, timeout=600)
+            for line in out.splitlines():
+                m = re.match(r"^(.*) is owned by (\S+) ", line)
+                if m:
+                    res.setdefault(m.group(1), set()).add(m.group(2))
+        return res
+
+
+def base_pkg(name):
+    return name.split(":")[0]
+
+
+# ===================================================================== compare
+class Report:
+    def __init__(self, a, b):
+        self.a, self.b = a, b
+        self.entries = []
+        self.notes = []
+
+    def add(self, sev, cat, text, detail=None, reason=None, watched=False):
+        if watched and sev < NOTABLE:
+            sev = NOTABLE
+        self.entries.append({"sev": sev, "cat": cat, "text": clean(text),
+                             "detail": [clean(d) for d in detail or [] if d],
+                             "reason": reason, "watched": bool(watched)})
+
+    def count(self, sev):
+        return sum(1 for e in self.entries if e["sev"] == sev)
+
+    def note(self, key, **kw):
+        n = [key, kw]
+        if n not in self.notes:
+            self.notes.append(n)
+
+
+def kv(a, b):
+    return (sorted(k for k in b if k not in a), sorted(k for k in a if k not in b),
+            sorted(k for k in b if k in a and a[k] != b[k]))
+
+
+def describe_value_change(old, new):
+    kind = lambda v: t("d_symlink") if v.startswith("l:") else t("d_file")   # noqa: E731
+    if old[:2] != new[:2]:
+        return [t("d_type", a=kind(old), b=kind(new))]
+    if old.startswith("l:"):
+        return [t("d_target", a=old[2:], b=new[2:])]
+    o, n = old.split(":"), new.split(":")
+    out = []
+    if o[1:2] != n[1:2]:
+        line = t("d_perms", a=o[1], b=n[1])
+        if int(n[1], 8) & 0o6000 and not int(o[1], 8) & 0o6000:
+            line += t("d_now_suid")
+        out.append(line)
+    if o[2:4] != n[2:4]:
+        out.append(t("d_owner", a=f"{o[2]}:{o[3]}", b=f"{n[2]}:{n[3]}"))
+    if len(o) == 7 and len(n) == 7:          # compared by metadata
+        if o[4:6] != n[4:6]:
+            out.append(t("d_size", a=o[4], b=n[4]))
+        elif o[6] != n[6] and not out:
+            out.append(t("d_attrs"))
+    elif o[4:] != n[4:]:
+        out.append(t("d_content"))
+    return out
+
+
+def text_diff(old, new):
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1))[2:]
+    if len(lines) > SHOW_LINES:
+        lines = lines[:SHOW_LINES] + [t("d_more_lines", n=len(lines) - SHOW_LINES)]
+    return lines
+
+
+def preview(text, sign):
+    lines = text.splitlines()
+    out = [f"{sign} {line}" for line in lines[:SHOW_LINES]]
+    if len(lines) > SHOW_LINES:
+        out.append(t("d_more_lines", n=len(lines) - SHOW_LINES))
+    return out
+
+
+def privileged_desc(v):
+    parts = dict(x.split("=", 1) for x in v.split() if "=" in x)
+    out = []
+    if "mode" in parts:
+        m = int(parts["mode"], 8)
+        if m & 0o4000:
+            out.append(t("p_setuid"))
+        if m & 0o2000:
+            out.append(t("p_setgid"))
+        out.append(t("p_mode", m=parts["mode"]))
+    if "caps" in parts:
+        out.append(t("p_caps"))
+    out.append(t("p_owner", o=parts.get("owner", "?")))
+    return ", ".join(out)
+
+
+def resolve_btf(keys):
+    """BTF ids of LSM/tracing links -> kernel function names (best effort)."""
+    ids = set()
+    for k in keys:
+        ids.update(re.findall(r"#btf(\d+)", k))
+    if not ids or not have("bpftool"):
+        return {}
+    rc, out, err = run(["bpftool", "btf", "dump", "file", "/sys/kernel/btf/vmlinux"], timeout=120)
+    names = {}
+    for line in out.splitlines():
+        m = re.match(r"^\[(\d+)\] FUNC '([^']+)'", line)
+        if m and m.group(1) in ids:
+            names[m.group(1)] = m.group(2)
+    return names
+
+
+def compare(A, B, owners=None, conf=None):
+    """Compare two snapshots. Returns a Report with every change classified."""
+    R = Report(A, B)
+    owners = owners or Owners()
+    conf = conf or load_conf()
+    eac_bin = conf.get("EAC_BIN") or DEFAULT_CONF["EAC_BIN"]
+    eac_unit = conf.get("EAC_UNIT") or DEFAULT_CONF["EAC_UNIT"]
+    eac_names = {os.path.basename(eac_bin), eac_unit, eac_unit.rsplit(".", 1)[0] + ".socket"}
+
+    # -- packages
+    pa, pb = A.get("packages", {}), B.get("packages", {})
+    p_add, p_rem, p_chg = kv(pa, pb)
+    changed_pkgs = {pkg_base(k) for k in p_add + p_chg} - {None}
+    removed_pkgs = {pkg_base(k) for k in p_rem} - {None}
+    pkgs_added = any(pkg_base(k) for k in p_add)
+    kernel_changed = any(KERNEL_PKGS.match(x) for x in changed_pkgs)
+    boot_pkg_changed = any(BOOTLOADER_PKGS.match(x) for x in changed_pkgs)
+    for k in p_add:
+        if "gpg-pubkey" in k:
+            R.add(CRIT, "cat_packages", t("e_key", k=k))
+        else:
+            R.add(NOTABLE, "cat_packages", f"+ {k} {pb[k]}", watched=is_watched(k))
+    for k in p_chg:
+        R.add(INFO, "cat_packages", f"{k} {pa[k]} → {pb[k]}", reason="rg_upgraded",
+              watched=is_watched(k))
+    for k in p_rem:
+        sev = NOTABLE if SECURITY_PKGS.match(pkg_base(k) or k.split("/")[-1]) else INFO
+        R.add(sev, "cat_packages", f"- {k} {pa[k]}", reason="rg_removed")
+
+    # -- files: collect the differences, then ask the package manager once
+    fdiffs = []
+    for area in ("files", "stat", "home"):
+        add, rem, chg = kv(A.get(area, {}), B.get(area, {}))
+        fdiffs += [("+", p, area) for p in add] + [("-", p, area) for p in rem] + \
+                  [("~", p, area) for p in chg]
+    lookup = [p for op, p, area in fdiffs if area != "home" and not NOISE.search(p)]
+    pva, pvb = A.get("privileged", {}), B.get("privileged", {})
+    v_add, v_rem, v_chg = kv(pva, pvb)
+    lookup += v_add + v_chg
+    sva, svb = A.get("services", {}), B.get("services", {})
+    s_new = [k for k in svb if k not in sva]
+    lookup += [svb[k] for k in s_new if svb[k]]
+    ra, rb = A.get("root_procs", {}), B.get("root_procs", {})
+    r_new = [k for k in rb if k not in ra]
+    lookup += [k.replace(" (deleted)", "") for k in r_new]
+    ma, mb = A.get("modules", {}), B.get("modules", {})
+    m_new = [k for k in mb if k not in ma]
+    mod_path = {}
+    if m_new and have("modinfo"):
+        for mod in m_new:
+            rc, out, err = run(["modinfo", "-n", mod])
+            if rc == 0 and out.strip().startswith("/"):
+                mod_path[mod] = os.path.realpath(out.strip())
+        lookup += list(mod_path.values())
+    if len(lookup) > LOOKUP_MAX:
+        R.note("n_lookup_cap", n=len(lookup), max=LOOKUP_MAX)
+    owners.lookup(lookup)
+    if not owners.backend:
+        R.note("n_no_pm")
+
+    ca, cb = A.get("_contents", {}), B.get("_contents", {})
+    homes = sorted({pw.pw_dir.rstrip("/") + "/" for pw in human_users()}, key=len, reverse=True)
+
+    def pick(own):
+        hit = [o for o in sorted(own) if base_pkg(o) in changed_pkgs]
+        return (hit or sorted(own))[0]
+
+    def classify(op, path, area):
+        """-> (severity, reason, explanation)"""
+        if area == "home":
+            rel = next((path[len(h):] for h in homes if path.startswith(h)), path)
+            for rx, why in HOME_CRITICAL:
+                if rx.search(rel):
+                    return CRIT, "home-persistence", t(why)
+            return NOTABLE, "home", ""
+        if NOISE.search(path):
+            return INFO, "rg_generated", ""
+        if path == eac_bin or os.path.basename(path) in eac_names:
+            return NOTABLE, "eac-own", t("w_eac_own")
+        if SELF_RE.search(path):
+            return NOTABLE, "monitor-own", t("w_monitor_own")
+        own = owners.get(path)
+        updated = bool(own) and any(base_pkg(o) in changed_pkgs for o in own)
+        if op == "-":
+            if own and not any(base_pkg(o) in changed_pkgs or base_pkg(o) in removed_pkgs
+                               for o in own):
+                return CRIT, "deleted-package-file", t("w_deleted_pkg", pkg=pick(own))
+            if CRITICAL.search(path) and DEFENSIVE.search(path):
+                return CRIT, "defence-removed", t("w_defence")
+            if CRITICAL.search(path):
+                return NOTABLE, "critical-removed", ""
+            return INFO, ("pkg:" + pick(own)) if own else "rg_files_removed", ""
+        if path in ("/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow"):
+            return (NOTABLE if pkgs_added else CRIT), "accounts", t("w_accounts")
+        if path.startswith("/boot/efi/"):
+            return (NOTABLE if boot_pkg_changed else CRIT), "bootloader", \
+                "" if boot_pkg_changed else t("w_efi")
+        if CRITICAL.search(path):
+            if updated:
+                # config and unit text from an update: show it; updated binaries are routine
+                if path in ca or path in cb:
+                    return NOTABLE, "pkg:" + pick(own), t("w_from_update", pkg=pick(own))
+                return INFO, "pkg:" + pick(own), ""
+            if own is None:
+                return CRIT, "critical", ""
+            return CRIT, "critical", t("w_owned_stale", pkg=pick(own)) if own else t("w_no_pkg")
+        if USR_SYSTEM.match(path):
+            if updated:
+                return INFO, "pkg:" + pick(own), ""
+            if own is None:
+                return NOTABLE, "unknown-owner", ""
+            if own:
+                if op == "~":
+                    return CRIT, "modified-outside-pm", t("w_modified", pkg=pick(own))
+                return NOTABLE, "owned-new", t("w_belongs", pkg=pick(own))
+            if LANG_PKGS.search(path):
+                return NOTABLE, "language-package", t("w_langpkg")
+            return CRIT, "unowned", t("w_unowned")
+        if path.startswith("/boot/"):
+            if updated:
+                return INFO, "pkg:" + pick(own), ""
+            if re.match(r"^/boot/grub2?/", path):
+                return NOTABLE, "bootloader-config", ""
+            return (NOTABLE if own else CRIT), "boot", "" if own else t("w_unowned")
+        if path.startswith(("/usr/local/", "/opt/")):
+            if updated:
+                return INFO, "pkg:" + pick(own), ""
+            return NOTABLE, "manual-software", "" if own else t("w_unowned")
+        if updated:
+            return INFO, "pkg:" + pick(own), ""
+        if path.startswith("/etc/") and op == "-":
+            return INFO, "rg_files_removed", ""
+        return NOTABLE, "other", ""
+
+    sources = {"files": (A.get("files", {}), B.get("files", {})),
+               "stat": (A.get("stat", {}), B.get("stat", {})),
+               "home": (A.get("home", {}), B.get("home", {}))}
+    for op, path, area in fdiffs:
+        sev, reason, why = classify(op, path, area)
+        watched = is_watched(path)
+        detail = []
+        if sev >= NOTABLE or watched:
+            old, new = sources[area]
+            if why:
+                detail.append(why)
+            if op == "~":
+                detail += describe_value_change(old[path], new[path])
+                if path in ca and path in cb:
+                    detail += text_diff(ca[path], cb[path])
+            elif op == "+":
+                if path in cb:
+                    detail += preview(cb[path], "+")
+                elif new[path].startswith("l:"):
+                    detail.append(t("d_link_to", target=new[path][2:]))
+            elif op == "-" and path in ca:
+                detail += preview(ca[path], "-")
+            if SENSITIVE.search(path) and op != "-":
+                detail.append(t("d_sensitive"))
+        if sev < CRIT and op != "-":
+            bad = [d for d in detail if d.startswith("+") and SUSPICIOUS_LINE.search(d)]
+            if bad:
+                sev = CRIT
+                detail.insert(0, t("d_red_flag", what=SUSPICIOUS_LINE.search(bad[0]).group(0)))
+        R.add(sev, "cat_files", f"{op} {path}", detail, reason, watched)
+
+    # -- boot and kernel security settings
+    qa, qb = A.get("posture", {}), B.get("posture", {})
+    for k in sorted(set(qa) | set(qb)):
+        va, vb = qa.get(k, "n/a"), qb.get(k, "n/a")
+        if va == vb:
+            continue
+        sev = CRIT
+        if (k == "kernel" and kernel_changed) or k in ("sysctl kernel.tainted", "iommu_groups") or \
+                (k == "cmdline" and qa.get("kernel") != qb.get("kernel")):
+            sev = NOTABLE
+        R.add(sev, "cat_boot", f"{k}: {va or t('empty')} → {vb or t('empty')}")
+
+    # -- eBPF
+    if A.get("bpf_source") != B.get("bpf_source"):
+        R.note("n_bpf_mismatch", a=A.get("bpf_source"), b=B.get("bpf_source"))
+    else:
+        ba, bb = A.get("bpf_progs", {}), B.get("bpf_progs", {})
+        for k in sorted(set(ba) | set(bb)):
+            na, nb = ba.get(k, {}).get("count", 0), bb.get(k, {}).get("count", 0)
+            if na == nb:
+                continue
+            ty, name, _tag = (k.split("|") + ["", ""])[:3]
+            own = bb.get(k, ba.get(k, {})).get("owners", [])
+            what = t("e_bpf1" if abs(nb - na) == 1 else "e_bpfn", type=ty, name=name or "?")
+            if own:
+                what += t("e_bpf_by", who=", ".join(own))
+            watched = is_watched(name) or any(is_watched(o) for o in own)
+            if nb < na:
+                R.add(INFO, "cat_ebpf", t("e_bpf_down", what=what, a=na, b=nb), reason="rg_unloaded")
+                continue
+            sev = INFO if name.startswith("sd_") else CRIT if (ty in POWERFUL_BPF or watched) \
+                else NOTABLE
+            R.add(sev, "cat_ebpf", t("e_bpf_up", what=what, a=na, b=nb),
+                  [t("d_bpf_hook", type=ty)] if ty in POWERFUL_BPF else [],
+                  reason="rg_systemd" if name.startswith("sd_") else None, watched=watched)
+        la, lb = A.get("bpf_links", {}), B.get("bpf_links", {})
+        btf = resolve_btf([k for k in lb if "#btf" in k and la.get(k, 0) < lb[k]])
+        for k in sorted(set(la) | set(lb)):
+            na, nb = la.get(k, 0), lb.get(k, 0)
+            if na == nb:
+                continue
+            lt, attach, prog = (k.split("|") + ["", ""])[:3]
+            m = re.search(r"#btf(\d+)", attach)
+            if m and m.group(1) in btf:
+                attach = attach.replace(m.group(0), " → " + btf[m.group(1)])
+            watched = is_watched(prog)
+            if nb < na:
+                R.add(INFO, "cat_ebpf", t("e_link_down", type=lt, attach=attach or "?", prog=prog),
+                      reason="rg_unloaded")
+                continue
+            sev = INFO if (lt == "cgroup" and not watched) else CRIT if (lt in POWERFUL_LINKS or watched) \
+                else NOTABLE
+            R.add(sev, "cat_ebpf", t("e_link_up", type=lt, attach=attach or "?", prog=prog),
+                  watched=watched)
+
+    # -- kernel modules
+    for mod in sorted(m_new):
+        if mod in NFT_MODULES:
+            R.add(INFO, "cat_modules", t("e_mod_up", name=mod), reason="rg_monitor")
+            continue
+        path = mod_path.get(mod)
+        own = owners.get(path) if path else None
+        dkms = bool(path and "/updates/dkms/" in path)
+        watched = is_watched(mod) or is_watched(path)
+        unowned = own is not None and not own and bool(path) and not dkms
+        R.add(CRIT if (unowned or watched) else NOTABLE, "cat_modules", t("e_mod_up", name=mod),
+              ([path] if path else []) + ([t("d_mod_unowned")] if unowned else []), watched=watched)
+    for mod in sorted(k for k in ma if k not in mb):
+        R.add(INFO, "cat_modules", t("e_mod_down", name=mod), reason="rg_unloaded")
+
+    # -- listening ports
+    la_, lb_ = A.get("listening", {}), B.get("listening", {})
+    for k in sorted(k for k in lb_ if k not in la_):
+        proto, ip, port, who = (k.split("|", 3) + ["", "", ""])[:4]
+        exposed = not is_loopback(ip)
+        R.add(CRIT if (proto.startswith("tcp") and exposed) else NOTABLE, "cat_network",
+              t("e_listen", proto=proto, ip=ip, port=port, who=who,
+                where=t("w_exposed") if exposed else t("w_local")), watched=is_watched(who))
+    for k in sorted(k for k in la_ if k not in lb_):
+        proto, ip, port, who = (k.split("|", 3) + ["", "", ""])[:4]
+        R.add(INFO, "cat_network", t("e_unlisten", proto=proto, ip=ip, port=port, who=who),
+              reason="rg_closed")
+
+    # -- setuid and file capabilities
+    for p in v_add + v_chg:
+        own = owners.get(p)
+        updated = bool(own) and any(base_pkg(o) in changed_pkgs for o in own)
+        detail = [t("d_before", what=privileged_desc(pva[p]))] if p in pva else []
+        if "caps=" in pvb[p] and have("getcap"):
+            rc, out, err = run(["getcap", p])
+            detail.append(out.strip())
+        if not updated and own is not None:
+            detail.append(t("d_not_update"))
+        R.add(NOTABLE if updated else CRIT, "cat_privileged",
+              t("e_priv", op="~" if p in pva else "+", path=p, what=privileged_desc(pvb[p])),
+              detail, watched=is_watched(p))
+    for p in v_rem:
+        R.add(INFO, "cat_privileged", t("e_priv_gone", path=p), reason="rg_files_removed")
+
+    # -- systemd
+    ua, ub = A.get("units", {}), B.get("units", {})
+    for k in sorted(k for k in ub if k not in ua):
+        en = ub[k].startswith("enabled") or ub[k] == "linked"
+        R.add(NOTABLE if en else INFO, "cat_services", t("e_unit_new", name=k, state=ub[k]),
+              reason=None if en else "rg_new_unit", watched=is_watched(k))
+    for k in sorted(k for k in ub if k in ua and ua[k] != ub[k]):
+        en = ub[k].startswith("enabled")
+        R.add(NOTABLE if en else INFO, "cat_services", t("e_unit_state", name=k, a=ua[k], b=ub[k]),
+              reason=None if en else "rg_unit_state", watched=is_watched(k))
+    for k in sorted(k for k in ua if k not in ub):
+        R.add(INFO, "cat_services", t("e_unit_gone", name=k), reason="rg_unit_removed")
+    for k in sorted(s_new):
+        fp = svb[k]
+        own = owners.get(fp) if fp else None
+        watched = is_watched(k) or is_watched(fp)
+        if watched:
+            sev, detail = CRIT, [t("d_eac_still")]
+        elif fp and own is not None and not own:
+            sev, detail = NOTABLE, [t("d_unit_unowned")]
+        else:
+            sev, detail = INFO, []
+        R.add(sev, "cat_services", t("e_svc_up", name=k, path=f" ({fp})" if fp else ""), detail,
+              reason="rg_started", watched=watched)
+    for k in sorted(k for k in sva if k not in svb):
+        R.add(INFO, "cat_services", t("e_svc_down", name=k), reason="rg_stopped")
+
+    # -- processes
+    for k in sorted(r_new):
+        exe = k.replace(" (deleted)", "")
+        own = owners.get(exe)
+        watched = is_watched(k) or is_watched(rb[k])
+        deleted = k.endswith(" (deleted)")
+        unowned = own is not None and not own
+        sev = CRIT if watched else NOTABLE if (deleted or unowned) else INFO
+        detail = [t("d_deleted_bin")] if deleted else [t("d_exe_unowned")] if unowned else []
+        R.add(sev, "cat_processes", t("e_root_proc", exe=k, comm=rb[k]), detail,
+              reason="rg_root_proc", watched=watched)
+    wa, wb = A.get("watched_procs", {}), B.get("watched_procs", {})
+    for k in sorted(k for k in wb if k not in wa):
+        R.add(CRIT if wb[k] == "uid 0" else NOTABLE, "cat_processes",
+              t("e_epic_proc", name=k, uid=wb[k]), [t("d_still_running")], watched=True)
+    for k in sorted(k for k in wa if k not in wb):
+        R.add(INFO, "cat_processes", t("e_epic_proc_end", name=k), reason="rg_ended")
+
+    # -- coverage
+    if A.get("meta", {}).get("deep") != B.get("meta", {}).get("deep"):
+        R.note("n_deep")
+    for err in B.get("errors", []):
+        if isinstance(err, str):           # snapshots from the stand-alone preview
+            R.note("n_raw", msg=err)
+        else:
+            R.note(err[0], **err[1])
+    return R
+
+
+# ===================================================================== report
+def header(title):
+    return f"── {title} " + "─" * max(4, 72 - len(title) - 4)
+
+
+def render(R, show_all=False, rid=None, trigger=None, changes=()):
+    L = []
+    w = L.append
+    ma, mb = R.a.get("meta", {}), R.b.get("meta", {})
+    bar = "═" * 72
+    w(bar)
+    w(t("r_title", version=VERSION))
+    if rid:
+        w(t("r_check", id=rid))
+    w(bar)
+    if trigger:
+        w(t("r_reason", what=t(trigger)))
+        for c in changes:
+            w(t("r_more", what=clean(c)))
+    for key, m in (("r_before", ma), ("r_after", mb)):
+        w(t(key, name=m.get("name", "?"), when=m.get("created", "?").replace("T", " "),
+            kernel=m.get("kernel", "?")))
+    w("")
+    na, nn = R.count(CRIT), R.count(NOTABLE)
+    if na:
+        w(t("v_alert", n=na))
+        w(t("v_alert_hint"))
+    else:
+        w(t("v_ok"))
+        if nn:
+            w(t("v_ok_notable", n=nn))
+
+    def sort_key(e):
+        c = CAT_ORDER.index(e["cat"]) if e["cat"] in CAT_ORDER else 99
+        return (c, not e["watched"], e["text"])
+
+    def entry(i, e):
+        tag = "  " + t("tag_epic") if e["watched"] else ""
+        w(f"   {i}. [{t(e['cat'])}] {e['text']}{tag}")
+        for d in e["detail"]:
+            w(f"      {d}")
+
+    for sev, key, limit in ((CRIT, "sec_crit", None), (NOTABLE, "sec_notable", LIST_MAX)):
+        items = sorted((e for e in R.entries if e["sev"] == sev), key=sort_key)
+        w("")
+        w(header(t(key)))
+        if not items:
+            w(t("none"))
+        shown = items if (show_all or limit is None) else items[:limit]
+        for i, e in enumerate(shown, 1):
+            entry(i, e)
+        if len(shown) < len(items):
+            w(t("more", n=len(items) - len(shown)))
+
+    infos = [e for e in R.entries if e["sev"] == INFO]
+    w("")
+    w(header(t("sec_routine")))
+    if not infos:
+        w(t("none"))
+    elif show_all:
+        for i, e in enumerate(sorted(infos, key=sort_key), 1):
+            entry(i, e)
+    else:
+        by_pkg, groups = {}, {}
+        for e in infos:
+            r = e["reason"] or ""
+            if e["cat"] == "cat_files" and r.startswith("pkg:"):
+                by_pkg[r[4:]] = by_pkg.get(r[4:], 0) + 1
+            else:
+                groups.setdefault(r if r.startswith("rg_") else "rg_other", []).append(e)
+        if by_pkg:
+            top = sorted(by_pkg.items(), key=lambda x: (-x[1], x[0]))
+            w(t("rt_pkgfiles", n=sum(by_pkg.values()), p=len(top)))
+            w("     " + ", ".join(clean(f"{k} ({n})") for k, n in top[:10]) +
+              (", …" if len(top) > 10 else ""))
+        for g in sorted(groups, key=lambda g: (g == "rg_other", g)):
+            es = groups[g]
+            w(t("rt_group", what=t(g), n=len(es)))
+            for e in es[:8]:
+                w(f"     {e['text']}")
+            if len(es) > 8:
+                w(t("rt_more", n=len(es) - 8))
+    w("")
+    w(header(t("sec_notes")))
+    if not R.notes:
+        w(t("none"))
+    for key, kw in R.notes:
+        w(" • " + clean(t(key, **kw)))
+    w("")
+    w(header(t("sec_limits")))
+    for key in ("lim_intent", "lim_meta", "lim_root", "lim_skip"):
+        w(t(key))
+    return "\n".join(L) + "\n"
+
+
+def colorize(text):
+    """Colours for a terminal. The text was cleaned before, so it holds no escape codes."""
+    c = {k: f"\033[{v}m" for k, v in (("red", "1;31"), ("yel", "1;33"), ("grn", "32"),
+                                     ("cyn", "1;36"), ("dim", "2"), ("off", "0"))}
+    out, sec = [], 0
+    for line in text.splitlines():
+        if line.startswith("VERDICT:"):
+            line = (c["red"] if "⚠" in line else c["grn"]) + line + c["off"]
+        elif line.startswith("── "):
+            sec = to_int(line[3:4], 0)
+            line = c["cyn"] + line + c["off"]
+        elif re.match(r"^ {3}\d+\. ", line):
+            col = c["red"] if sec == 1 else c["yel"] if sec == 2 else c["dim"]
+            line = re.sub(r"^( {3}\d+\.)", lambda m: col + m.group(1) + c["off"], line)
+            line = line.replace("[Epic/EAC]", c["cyn"] + "[Epic/EAC]" + c["off"])
+        elif re.match(r"^ {6}\+", line):
+            line = c["grn"] + line + c["off"]
+        elif re.match(r"^ {6}-(?!-)", line):
+            line = c["red"] + line + c["off"]
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def make_summary(R, rid, kind, changes):
+    """The file the notifier reads (same format as the session reports)."""
+    na, nn = R.count(CRIT), R.count(NOTABLE)
+    crit = [e for e in R.entries if e["sev"] == CRIT]
+    epic = [e for e in crit if e["watched"]] or crit
+    if na:
+        title = t("sm_alert_title", n=na)
+        where = {"update": "sm_epic_update", "session": "sm_after_session"}.get(kind, "sm_periodic")
+        body = " · ".join([t(where)] + [e["text"][:90] for e in epic[:2]])
+    else:
+        fn = next((c for c in changes if c.startswith("Fortnite ") and " → " in c), None)
+        title = t("sm_fn_title", v=fn.split(" → ", 1)[1]) if fn else t("sm_upd_title")
+        body = t("sm_ok_body", what=changes[0] if changes else t(f"trig_{kind}"), nn=nn)
+    return (f"VERDICT={'alert' if na else 'ok'}\nCRITICAL={na}\nNOTABLE={nn}\n"
+            f"TITLE={notify_safe(clean(title))}\nBODY={notify_safe(clean(body))}\nID={rid}\n"
+            f"LANG={LANG}\n")
+
+
+def write_notify_report(conf, rid, report, summary):
+    """Hand a report to the desktop notifier: same folder, permissions and order as eac-monitor
+    (the summary is written last, so the notifier never reads a half-written report)."""
+    gid = user_gid(conf)
+    root = os.geteuid() == 0
+    d = os.path.join(REPORT_DIR, rid)
+    for folder in (REPORT_DIR, d):            # like eac-monitor: root + your group, setgid
+        os.makedirs(folder, exist_ok=True)
+        if root:
+            os.chown(folder, 0, gid)
+        os.chmod(folder, 0o2770)
+    for name, content in (("report.txt", report), ("summary", summary)):
+        tmp = os.path.join(d, f".{name}.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        if root:
+            os.chown(tmp, 0, gid)
+        os.chmod(tmp, 0o660)
+        os.replace(tmp, os.path.join(d, name))
+
+
+def save_history(rid, kind, report, info):
+    os.makedirs(HISTORY_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(HISTORY_DIR, rid + ".txt")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(report)
+    idx_path = os.path.join(HISTORY_DIR, "index.json")
+    idx = read_json(idx_path)
+    idx = idx if isinstance(idx, list) else []
+    idx.append(dict(info, id=rid, kind=kind, created=time.time()))
+    for old in idx[:-HISTORY_KEEP]:
+        try:
+            os.unlink(os.path.join(HISTORY_DIR, old["id"] + ".txt"))
+        except (OSError, KeyError):
+            pass
+    write_json(idx_path, idx[-HISTORY_KEEP:])
+
+
+def load_history():
+    idx = read_json(os.path.join(HISTORY_DIR, "index.json"))
+    return idx if isinstance(idx, list) else []
+
+
+# ===================================================================== Epic / Fortnite state
+def pe_version(path):
+    """Version string from a Windows .exe's resources; reads only the .rsrc section."""
+    try:
+        with open(path, "rb") as f:
+            mz = f.read(64)
+            if len(mz) < 64 or mz[:2] != b"MZ":
+                return None
+            pe, = struct.unpack_from("<I", mz, 0x3C)
+            f.seek(pe)
+            hdr = f.read(24)
+            if hdr[:4] != b"PE\0\0":
+                return None
+            nsec, = struct.unpack_from("<H", hdr, 6)
+            optsize, = struct.unpack_from("<H", hdr, 20)
+            f.seek(pe + 24 + optsize)
+            table = f.read(40 * min(nsec, 96))
+            data = None
+            for i in range(len(table) // 40):
+                if table[i * 40:i * 40 + 8].rstrip(b"\0") == b".rsrc":
+                    size, ptr = struct.unpack_from("<II", table, i * 40 + 16)
+                    f.seek(ptr)
+                    data = f.read(min(size, 32 << 20))
+                    break
+    except (OSError, struct.error):
+        return None
+    if not data:
+        return None
+    for off in (0, 1):
+        text = data[off:off + (len(data) - off) // 2 * 2].decode("utf-16-le", "ignore")
+        m = FORTNITE_VER_RE.search(text)
+        if m:
+            return m.group(0)
+        m = PRODUCT_VER_RE.search(text)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return None
+
+
+def _find_named(root, name, max_depth):
+    if not os.path.isdir(root):
+        return
+    if os.path.isdir(os.path.join(root, name)):
+        yield os.path.join(root, name)
+        return
+    stack = [(root, 0)]
+    while stack:
+        d, depth = stack.pop()
+        try:
+            entries = list(os.scandir(d))
+        except OSError:
+            continue
+        for e in entries:
+            try:
+                if not e.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            if e.name == name:
+                yield e.path
+            elif depth + 1 < max_depth and e.name not in SKIP_DIRS and not e.name.startswith("."):
+                stack.append((e.path, depth + 1))
+
+
+def discover_fortnite(conf):
+    roots = conf_paths(conf, "FORTNITE_DIRS")
+    for pw in human_users():
+        for rel in ("EpicGames", "Epic Games", "Games", ".local/share/Epic",
+                    ".local/share/EpicGames", ".local/share/Epic Games"):
+            roots.append(os.path.join(pw.pw_dir, rel))
+    for pat in FORTNITE_GLOBS:
+        roots += sorted(glob.glob(pat))
+    found, seen = [], set()
+    for root in roots:
+        for d in _find_named(root, "FortniteGame", 4):
+            inst = os.path.dirname(d)
+            try:
+                st = os.stat(inst)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) not in seen:     # the same folder via a bind mount counts once
+                seen.add((st.st_dev, st.st_ino))
+                found.append(inst)
+    return found
+
+
+def fortnite_info(inst, vercache):
+    exe = os.path.join(inst, *FORTNITE_EXE)
+    fp = fingerprint(exe)
+    ver = None
+    if fp:
+        ver = vercache.get(fp)
+        if ver is None:
+            ver = pe_version(exe) or ""
+            vercache[fp] = ver
+    label = ver.replace("++Fortnite+", "") if ver else ("" if fp else "-")
+    return {"version": label, "fp": f"{fp or 'no-exe'}|{dir_fingerprint(os.path.join(inst, '.egstore'))}"}
+
+
+def version_label(v):
+    return t("ver_missing") if v == "-" else (v or t("ver_unknown"))
+
+
+def _exec_binary(line):
+    try:
+        toks = shlex.split(line)
+    except ValueError:
+        toks = line.split()
+    while toks and (toks[0] == "env" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0])):
+        toks.pop(0)
+    if not toks or toks[0] in ("flatpak", "gtk-launch", "xdg-open"):
+        return None                       # flatpaks are tracked as packages
+    p = toks[0] if os.path.isabs(toks[0]) else (shutil.which(toks[0]) or "")
+    return p if p and os.path.exists(p) else None
+
+
+def discover_launchers(conf):
+    paths = {p for p in conf_paths(conf, "LAUNCHER_PATHS") if os.path.exists(p)}
+    app_dirs = ["/usr/share/applications", "/usr/local/share/applications",
+                "/var/lib/flatpak/exports/share/applications"]
+    for pw in human_users():
+        h = glob.escape(pw.pw_dir)
+        app_dirs += [os.path.join(pw.pw_dir, ".local/share/applications"),
+                     os.path.join(pw.pw_dir, ".local/share/flatpak/exports/share/applications")]
+        for pat in ("Applications/*[Ee]pic*[Gg]ames*", "Games/*[Ee]pic*[Gg]ames*[Ll]auncher*",
+                    "Downloads/*[Ee]pic*[Gg]ames*[Ll]auncher*.AppImage", ".local/bin/*[Ee]pic*[Gg]ames*",
+                    "*[Ee]pic*[Gg]ames*[Ll]auncher*.AppImage"):
+            paths.update(glob.glob(os.path.join(h, pat)))
+    for pat in ("/opt/*[Ee]pic*[Gg]ames*", "/usr/bin/*epic*games*", "/usr/local/bin/*epic*games*"):
+        paths.update(glob.glob(pat))
+    for d in app_dirs:
+        for f in glob.glob(os.path.join(glob.escape(d), "*.desktop")):
+            txt = read_text(f)[:20000]
+            name = re.search(r"^Name=(.*)$", txt, re.M)
+            if not (EPIC_APP_RE.search(os.path.basename(f)) or (name and EPIC_APP_RE.search(name.group(1)))):
+                continue
+            m = re.search(r"^Exec=(.*)$", txt, re.M)
+            exe = _exec_binary(m.group(1)) if m else None
+            if exe:
+                paths.add(exe)
+    out = {}
+    for p in paths:                       # a symlink and its target are the same launcher
+        out.setdefault(os.path.realpath(p), p)
+    return sorted(out)
+
+
+def epic_units():
+    dirs = [d for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+                        "/etc/systemd/user", "/usr/lib/systemd/user") if real_dir(d)]
+    dirs += [os.path.join(pw.pw_dir, ".config/systemd/user") for pw in human_users()]
+    res = {}
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if not is_watched(n) or not os.path.isfile(p):
+                continue
+            txt = read_text(p)
+            parts = [hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:16]]
+            for m in re.finditer(r"^ExecStart(?:Pre|Post)?=\s*[-@:+!]*(\S+)", txt, re.M):
+                parts.append(f"{m.group(1)}={fingerprint(m.group(1)) or 'missing'}")
+            res[p] = "|".join(parts)
+    return res
+
+
+def epic_packages(st):
+    """Epic packages without starting any program (the check runs every 5 minutes and every
+    program start by root is recorded by the audit rules)."""
+    out = {}
+    status = DPKG_STATUS
+    fp = fingerprint(status)
+    if fp:
+        cache = st.get("dpkg_cache") or {}
+        if cache.get("fp") != fp:
+            pk = {}
+            for block in read_text(status).split("\n\n"):
+                f = dict(re.findall(r"^(Package|Status|Version|Architecture): (.*)$", block, re.M))
+                if f.get("Package") and is_watched(f["Package"]) and \
+                        f.get("Status", "").endswith(" installed"):
+                    pk[f"deb/{f['Package']}:{f.get('Architecture', '?')}"] = f.get("Version", "")
+            cache = st["dpkg_cache"] = {"fp": fp, "pkgs": pk}
+        out.update(cache["pkgs"])
+    try:
+        for d in os.listdir(PACMAN_LOCAL):
+            parts = d.rsplit("-", 2)
+            if len(parts) == 3 and is_watched(parts[0]):
+                out["pac/" + parts[0]] = f"{parts[1]}-{parts[2]}"
+    except OSError:
+        pass
+    bases = [FLATPAK_SYSTEM] + [os.path.join(pw.pw_dir, ".local/share/flatpak/app")
+                                        for pw in human_users()]
+    for base in bases:
+        try:
+            apps = os.listdir(base)
+        except OSError:
+            continue
+        for app in apps:
+            if is_watched(app):
+                try:
+                    out[f"flatpak/{app}@{base}"] = os.readlink(os.path.join(base, app, "current", "active"))[:12]
+                except OSError:
+                    out[f"flatpak/{app}@{base}"] = "?"
+    try:
+        for name in os.listdir(SNAP_ROOT):
+            if is_watched(name):
+                try:
+                    out["snap/" + name] = os.readlink(os.path.join(SNAP_ROOT, name, "current"))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    rpmdb = next((d for d in ("/var/lib/rpm", "/usr/lib/sysimage/rpm") if os.path.isdir(d)), None)
+    if rpmdb and have("rpm"):
+        fp = dir_fingerprint(rpmdb)
+        cache = st.get("rpm_cache") or {}
+        if cache.get("fp") != fp:
+            pk = {k: v for k, v in collect_packages([]).items() if k.startswith("rpm/") and is_watched(k)}
+            cache = st["rpm_cache"] = {"fp": fp, "pkgs": pk}
+        out.update(cache["pkgs"])
+    return out
+
+
+def proton_runtimes():
+    res = {}
+    for pw in human_users():
+        for d in glob.glob(os.path.join(glob.escape(pw.pw_dir), ".local/share/com.epicgames.*/compat/runtime")):
+            try:
+                res[d] = ", ".join(sorted(os.listdir(d)))
+            except OSError:
+                pass
+    return res
+
+
+def epic_state(conf, st):
+    """A cheap fingerprint of everything Epic: Fortnite build, launcher, EAC, Proton runtimes,
+    packages and unit files. Starts no program."""
+    now = time.time()
+    if conf.get("FORTNITE_DIRS", "") != st.get("conf_dirs"):
+        st["conf_dirs"], st["discovered_at"] = conf.get("FORTNITE_DIRS", ""), 0
+    dirs = st.get("fortnite_dirs") or []
+    every = 6 * 3600 if dirs else 1800
+    if now - st.get("discovered_at", 0) > every or any(not os.path.isdir(d) for d in dirs):
+        dirs = discover_fortnite(conf)
+        st["fortnite_dirs"], st["discovered_at"] = dirs, now
+    vercache = st.setdefault("vercache", {})
+    state = {"fortnite": {}, "launchers": {}, "units": epic_units(), "packages": epic_packages(st),
+             "eac": {}, "runtimes": proton_runtimes()}
+    for inst in dirs:
+        if os.path.isdir(inst):
+            state["fortnite"][inst] = fortnite_info(inst, vercache)
+    for p in discover_launchers(conf):
+        state["launchers"][p] = (fingerprint(p) if os.path.isfile(p) else dir_fingerprint(p, 2)) or "?"
+    eac = conf.get("EAC_BIN") or DEFAULT_CONF["EAC_BIN"]
+    if fingerprint(eac):
+        state["eac"][eac] = fingerprint(eac)
+    live = {v["fp"].split("|")[0] for v in state["fortnite"].values()}
+    for k in list(vercache):
+        if k not in live:
+            del vercache[k]
+    return state
+
+
+def summarize_state(cur):
+    out = [t("ss_fn", v=version_label(v["version"])) for _, v in sorted(cur.get("fortnite", {}).items())] \
+        or [t("ss_fn_none")]
+    out.append(t("ss_launchers", n=len(cur.get("launchers", {}))))
+    if cur.get("packages"):
+        out.append(t("ss_pkgs", n=len(cur["packages"])))
+    if cur.get("units"):
+        out.append(t("ss_units", n=len(cur["units"])))
+    return out
+
+
+def describe_changes(old, new):
+    out = []
+    fo, fn = old.get("fortnite", {}), new.get("fortnite", {})
+    for d in sorted(set(fo) | set(fn)):
+        a, b = fo.get(d), fn.get(d)
+        if a and b and a["fp"] != b["fp"]:
+            if a["version"] != b["version"]:
+                out.append(t("ch_fn", a=version_label(a["version"]), b=version_label(b["version"])))
+            else:
+                out.append(t("ch_fn_files", v=version_label(b["version"])))
+        elif b and not a:
+            out.append(t("ch_fn_new", path=d, v=version_label(b["version"])))
+        elif a and not b:
+            out.append(t("ch_fn_gone", path=d))
+    for key, what in (("launchers", "what_launcher"), ("eac", "what_eac"), ("units", "what_unit"),
+                      ("runtimes", "what_runtime")):
+        lo, ln = old.get(key, {}), new.get(key, {})
+        for p in sorted(set(lo) | set(ln)):
+            if p in lo and p in ln and lo[p] != ln[p]:
+                out.append(t("ch_updated", what=t(what), path=p) +
+                           (f" ({lo[p]} → {ln[p]})" if key == "runtimes" else ""))
+            elif p in ln and p not in lo:
+                out.append(t("ch_new", what=t(what), path=p))
+            elif p in lo and p not in ln:
+                out.append(t("ch_removed", what=t(what), path=p))
+    po, pn = old.get("packages", {}), new.get("packages", {})
+    for k in sorted(set(po) | set(pn)):
+        if k in po and k in pn and po[k] != pn[k]:
+            out.append(t("ch_pkg", k=k, a=po[k], b=pn[k]))
+        elif k in pn and k not in po:
+            out.append(t("ch_pkg_new", k=k, v=pn[k]))
+        elif k in po and k not in pn:
+            out.append(t("ch_pkg_gone", k=k))
+    return [clean(c) for c in out]
+
+
+def game_running(conf):
+    """(what, is_the_game): the game itself, or an EAC session without a visible game."""
+    skip = _ancestors()
+    for pid in pids():
+        if pid in skip:
+            continue
+        cmd = read_text(f"/proc/{pid}/cmdline").replace("\0", " ")
+        if SELF_RE.search(cmd):
+            continue
+        comm = read_text(f"/proc/{pid}/comm").strip()
+        if GAME_RE.search(comm) or GAME_RE.search(cmd):
+            if re.search(r"^State:\s*[ZX]", read_text(f"/proc/{pid}/status"), re.M):
+                continue                   # exited, not reaped yet
+            return comm or "Fortnite", True
+    if os.path.exists(os.path.join(RUN_DIR, "active")):
+        return "Easy Anti-Cheat", False
+    procs = os.path.join(CGROUP_ROOT, "system.slice", conf.get("EAC_UNIT") or DEFAULT_CONF["EAC_UNIT"],
+                         "cgroup.procs")
+    if read_text(procs).strip():
+        return "Easy Anti-Cheat", False
+    return None, False
+
+
+# ===================================================================== automatic checks
+def load_state():
+    return read_json(os.path.join(UPD_DIR, "state.json")) or {}
+
+
+def save_state(st):
+    os.makedirs(UPD_DIR, mode=0o700, exist_ok=True)
+    write_json(os.path.join(UPD_DIR, "state.json"), st)
+
+
+def enough_space(path):
+    try:
+        v = os.statvfs(path)
+        return v.f_bavail * v.f_frsize >= MIN_FREE
+    except OSError:
+        return True
+
+
+def prune_auto(snapdir, keep, protect):
+    autos = [n for n in list_snapshots(snapdir) if "-auto-" in n]
+    for n in autos[:max(0, len(autos) - keep)]:
+        if n not in protect:
+            shutil.rmtree(os.path.join(snapdir, n), ignore_errors=True)
+
+
+def cleanup_reports(conf):
+    """Update reports that the notifier never showed expire like the session reports."""
+    age = (to_int(conf.get("RETENTION_DAYS"), 3) or 3) * 86400
+    for d in glob.glob(os.path.join(REPORT_DIR, "*-update")) + glob.glob(os.path.join(REPORT_DIR, "*-check")):
+        try:
+            if time.time() - os.path.getmtime(d) > age:
+                shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def run_check(opts, conf, st, cur, kind):
+    old = st["baseline"]
+    new = take(opts["dir"], quiet=True, suffix="auto-" + kind)
+    R = compare(load(opts["dir"], old), load(opts["dir"], new))
+    changes = describe_changes(st.get("versions") or {}, cur) if kind == "update" else []
+    rid = time.strftime("%Y%m%d-%H%M%S") + ("-update" if kind == "update" else "-check")
+    report = render(R, False, rid, f"trig_{kind}", changes)
+    na, nn = R.count(CRIT), R.count(NOTABLE)
+    crit = [e for e in R.entries if e["sev"] == CRIT]
+    epic_crit = [e for e in crit if e["watched"]]
+    keep = kind == "update" or bool(na or nn)
+    if keep:
+        save_history(rid, kind, report, {"before": old, "after": new, "changes": changes,
+                                          "critical": na, "notable": nn})
+    mode = conf.get("UPDATE_NOTIFY", "updates")
+    notify = mode != "off" and (
+        (kind == "update" and (mode in ("updates", "all") or na)) or
+        (kind != "update" and (epic_crit or (mode == "all" and crit))))
+    if notify:
+        write_notify_report(conf, rid, report, make_summary(R, rid, kind, changes))
+    used = {n for r in load_history() for n in (r.get("before"), r.get("after"))}
+    if not keep and "-auto-" in old and old not in used:
+        shutil.rmtree(os.path.join(opts["dir"], old), ignore_errors=True)   # nothing to keep it for
+    st.update(baseline=new, baseline_time=time.time(), versions=cur, pending=None,
+              pending_since=None, seen_game=False)
+    prune_auto(opts["dir"], max(2, to_int(conf.get("SNAPSHOT_KEEP"), 12) or 12), protect={new} | used)
+    return t("lg_result", kind=t(f"kind_{kind}"), na=na, nn=nn,
+             extra=t("lg_result_report", id=rid) if keep else ""), 3 if na else 0
+
+
+def check_step(opts, conf, st):
+    now = time.time()
+    stable = (to_int(conf.get("UPDATE_STABLE_MINUTES"), 10) or 0) * 60
+    refresh = (to_int(conf.get("UPDATE_REFRESH_HOURS"), 12) or 12) * 3600
+    cur = epic_state(conf, st)
+    game, is_game = (None, False) if opts["now"] else game_running(conf)
+    if game and not is_game:
+        # EAC without the game: wait, but not forever (EAC that stays resident is a finding)
+        st.setdefault("eac_only_since", now)
+        if now - st["eac_only_since"] > EAC_GRACE:
+            game = None
+    else:
+        st.pop("eac_only_since", None)
+    if game:
+        st["seen_game"] = True
+    if not st.get("baseline") or st["baseline"] not in list_snapshots(opts["dir"]):
+        if game:
+            return t("lg_wait_baseline", game=game), 0
+        if not enough_space(opts["dir"]):
+            return t("lg_space"), 0
+        st.update(baseline=take(opts["dir"], quiet=True, suffix="auto-baseline"), baseline_time=now,
+                  versions=cur, pending=None, pending_since=None, seen_game=False)
+        return t("lg_baseline", what=", ".join(summarize_state(cur))), 0
+    changed = cur != st.get("versions")
+    if not changed:
+        st["pending"] = None
+    elif st.get("pending") != cur:
+        st["pending"], st["pending_since"] = cur, now
+        what = "; ".join(describe_changes(st.get("versions") or {}, cur)[:2]) or t("files_changed")
+        if not opts["now"] and (game or stable > 0):
+            return t("lg_change", what=what, extra=t("lg_change_game", game=game) if game else ""), 0
+    if game:
+        return t("lg_running", game=game), 0
+    if not enough_space(opts["dir"]):
+        return t("lg_space"), 0
+    if changed:
+        if not opts["now"] and now - (st.get("pending_since") or now) < stable:
+            return t("lg_settle"), 0
+        return run_check(opts, conf, st, cur, "update")
+    if st.get("seen_game"):
+        return run_check(opts, conf, st, cur, "session")
+    if opts["now"] or now - st.get("baseline_time", 0) > refresh:
+        return run_check(opts, conf, st, cur, "refresh")
+    return t("lg_nochange"), 0
+
+
+def log(msg):
+    print(f"{time.strftime('%H:%M:%S')} {clean(msg)}", flush=True)
+
+
+def cmd_check(opts):
+    conf = load_conf()
+    if not is_yes(conf.get("UPDATE_CHECK", "yes")) and not opts["now"]:
+        log(t("lg_off", conf=CONF_FILE))
+        return 0
+    ensure_dir(opts["dir"])
+    os.makedirs(UPD_DIR, mode=0o700, exist_ok=True)
+    lockf = open(os.path.join(UPD_DIR, "check.lock"), "a")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log(t("lg_busy"))
+        return 0
+    st = load_state()
+    code = 0
+    try:
+        cleanup_reports(conf)
+        msg, code = check_step(opts, conf, st)
+    except Fatal:
+        raise
+    except Exception as e:  # noqa: BLE001 — log it, keep the state file sane, retry next time
+        msg, code = t("lg_error", err=f"{type(e).__name__}: {e}"), 1
+    st["last_result"], st["last_run"] = msg, time.time()
+    save_state(st)
+    write_public_status(st)
+    log(msg)
+    return code
+
+
+def write_public_status(st):
+    """A world-readable one-liner for `eac-monitor status` (no paths, no file contents)."""
+    path = os.path.join(STATE_DIR, "updates.status")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"LAST_RUN={int(st.get('last_run', 0))}\nRESULT={notify_safe(clean(st.get('last_result', '')))}\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+# ===================================================================== commands
+def _span(ts):
+    s = int(time.time() - ts)
+    if s < 60:
+        return t("span_s", n=s)
+    if s < 3600:
+        return t("span_m", n=s // 60)
+    if s < 172800:
+        return t("span_h", n=round(s / 3600, 1))
+    return t("span_d", n=s // 86400)
+
+
+def _ago(ts):
+    return t("st_ago", when=fmt_ts(ts), span=_span(ts)) if ts else t("st_never")
+
+
+def print_watch_list(cur):
+    for d, v in sorted(cur.get("fortnite", {}).items()):
+        print(clean(t("w_fn", v=version_label(v["version"]), path=d)))
+    if not cur.get("fortnite"):
+        print(t("w_fn_none", conf=CONF_FILE))
+    for p in cur.get("launchers", {}):
+        print(clean(t("w_launcher", path=p)))
+    if not cur.get("launchers"):
+        print(t("w_launcher_none", conf=CONF_FILE))
+    for p in cur.get("eac", {}):
+        print(clean(t("w_eac", path=p)))
+    for d, names in sorted(cur.get("runtimes", {}).items()):
+        print(clean(t("w_runtime", path=d, names=names or "-")))
+    for k, v in sorted(cur.get("packages", {}).items()):
+        print(clean(t("w_pkg", k=k, v=v)))
+    for p in sorted(cur.get("units", {})):
+        print(clean(t("w_unit", path=p)))
+
+
+def cmd_status(opts):
+    conf = load_conf()
+    st = load_state()
+    print(t("st_title", version=VERSION))
+    enabled = active = ""
+    if have("systemctl"):
+        enabled = run(["systemctl", "is-enabled", TIMER])[1].strip()
+        active = run(["systemctl", "is-active", TIMER])[1].strip()
+    if enabled == "enabled" and active == "active":
+        print(t("st_on"))
+        rc, out, err = run(["systemctl", "list-timers", "--all", "--no-legend", "--no-pager", TIMER])
+        if out.split():
+            print(t("st_next", when=" ".join(out.split()[:4])))
+    else:
+        why = f"UPDATE_CHECK={conf.get('UPDATE_CHECK')}" if not is_yes(conf.get("UPDATE_CHECK")) \
+            else f"{TIMER}: {enabled or '?'}/{active or '?'}"
+        print(t("st_off", why=why))
+    print(t("st_last", when=_ago(st.get("last_run")),
+            res=" — " + clean(st["last_result"]) if st.get("last_result") else ""))
+    if st.get("baseline"):
+        print(t("st_baseline", name=st["baseline"], when=_ago(st.get("baseline_time"))))
+    if st.get("pending"):
+        print(t("st_pending", when=_ago(st.get("pending_since"))))
+    print("")
+    print(t("st_watch"))
+    print_watch_list(epic_state(conf, json.loads(json.dumps(st))))   # a copy: don't save
+    hist = load_history()
+    if hist:
+        print("")
+        print(t("st_recent"))
+        for i, r in enumerate(reversed(hist[-5:]), 1):
+            print(clean(t("st_line", n=i, when=fmt_ts(r.get("created", 0)),
+                          kind=t(f"kind_{r.get('kind', 'manual')}"), na=r.get("critical", 0),
+                          nn=r.get("notable", 0), what="; ".join(r.get("changes", [])[:1]))))
+        print(t("st_read"))
+    return 0
+
+
+def cmd_report(opts, args):
+    hist = list(reversed(load_history()))
+    if not hist:
+        print(t("rp_none"))
+        return 0
+    if opts["list"]:
+        for i, r in enumerate(hist, 1):
+            print(clean(t("st_line", n=i, when=fmt_ts(r.get("created", 0)),
+                          kind=t(f"kind_{r.get('kind', 'manual')}"), na=r.get("critical", 0),
+                          nn=r.get("notable", 0), what="; ".join(r.get("changes", [])[:1]))))
+        return 0
+    n = to_int(args[0], 0) if args else 1
+    if not n or not 1 <= n <= len(hist):
+        raise Fatal(t("rp_bad", n=args[0] if args else n))
+    text = read_text(os.path.join(HISTORY_DIR, hist[n - 1].get("id", "") + ".txt"))
+    sys.stdout.write(colorize(text) if opts["color"] else text)
+    return 0
+
+
+def cmd_updates(args):
+    if not args or args[0] not in ("on", "off"):
+        print(t("up_usage"))
+        return 2
+    if args[0] == "on":
+        if not os.path.exists(os.path.join(UNIT_DIR, TIMER)):
+            print(t("up_no_units"))
+            return 1
+        save_conf_value("UPDATE_CHECK", "yes")
+        rc, out, err = run(["systemctl", "enable", "--now", TIMER])
+        if rc != 0:
+            print(t("up_failed", err=err.strip()))
+            return 1
+        print(t("up_on"))
+        return 0
+    save_conf_value("UPDATE_CHECK", "no")
+    run(["systemctl", "disable", "--now", TIMER])
+    print(t("up_off"))
+    return 0
+
+
+def cmd_take(opts, args):
+    print(t("taking"))
+    name = take(opts["dir"], args[0] if args else None, opts["deep"])
+    print("")
+    print(t("compare_later", name=name))
+    return 0
+
+
+def show(opts, text):
+    sys.stdout.write(colorize(text) if opts["color"] else text)
+
+
+def cmd_diff(opts, args):
+    ensure_dir(opts["dir"], create=False)
+    names = list_snapshots(opts["dir"])
+    if len(args) >= 2:
+        a, b = resolve(opts["dir"], args[0]), resolve(opts["dir"], args[1])
+    elif args:
+        a, b = resolve(opts["dir"], args[0]), (names[-1] if names else None)
+    else:
+        if len(names) < 2:
+            raise Fatal(t("need_two", n=len(names)))
+        a, b = names[-2], names[-1]
+    if a == b:
+        raise Fatal(t("same_snap", name=a))
+    R = compare(load(opts["dir"], a), load(opts["dir"], b))
+    text = render(R, opts["all"], trigger="trig_manual")
+    show(opts, text)
+    if opts["output"]:
+        with open(opts["output"], "w", encoding="utf-8") as f:
+            f.write(text)
+        print("\n" + t("report_written", path=opts["output"]))
+    return 3 if R.count(CRIT) else 0
+
+
+def cmd_guard(opts, args):
+    label = args[0] if args else None
+    print(t("guard_1"))
+    a = take(opts["dir"], label, opts["deep"], suffix="before")
+    print("")
+    print(t("guard_2"))
+    try:
+        input()
+        while True:
+            _, watched = collect_procs()
+            busy = sorted(k for k in watched if not SELF_RE.search(k))
+            if not busy:
+                break
+            print(t("guard_busy"))
+            for k in busy:
+                print("    " + clean(k))
+            print(t("guard_busy_hint"))
+            if input().strip().lower() == "go":
+                break
+    except (KeyboardInterrupt, EOFError):
+        print("\n" + t("guard_cancel", name=a))
+        return 130
+    print(t("guard_3"))
+    b = take(opts["dir"], label, opts["deep"], suffix="after")
+    R = compare(load(opts["dir"], a), load(opts["dir"], b))
+    rid = time.strftime("%Y%m%d-%H%M%S") + "-manual"
+    text = render(R, opts["all"], rid, "trig_manual")
+    print("")
+    show(opts, text)
+    save_history(rid, "manual", text, {"before": a, "after": b, "changes": [],
+                                       "critical": R.count(CRIT), "notable": R.count(NOTABLE)})
+    print("\n" + t("guard_saved"))
+    return 3 if R.count(CRIT) else 0
+
+
+def cmd_list(opts):
+    ensure_dir(opts["dir"], create=False)
+    names = list_snapshots(opts["dir"])
+    if not names:
+        print(t("no_snapshots"))
+        return 0
+    print(f"{t('col_name'):<44} {t('col_created'):<19} {t('col_kernel'):<24} {t('col_size'):>7}")
+    for n in names:
+        p = os.path.join(opts["dir"], n)
+        try:
+            meta = _read_gz(os.path.join(p, "snapshot.json.gz"))["meta"]
+        except (OSError, ValueError, KeyError):
+            meta = {"created": "?", "kernel": "?"}
+        size = sum(os.path.getsize(os.path.join(p, f)) for f in os.listdir(p))
+        print(f"{n:<44} {meta['created'].replace('T', ' '):<19} {meta['kernel']:<24} {size / 1e6:6.1f}M")
+    return 0
+
+
+def cmd_rm(opts, args):
+    ensure_dir(opts["dir"], create=False)
+    names = set(list_snapshots(opts["dir"]))
+    for n in args:
+        if n not in names:
+            raise Fatal(t("rm_exact", name=n))
+    for n in args:
+        shutil.rmtree(os.path.join(opts["dir"], n))
+        print(t("removed", name=n))
+    return 0
+
+
+def cmd_prune(opts):
+    ensure_dir(opts["dir"], create=False)
+    keep = to_int(opts["keep"], 0)
+    if not keep or keep < 1:
+        raise Fatal(t("keep_bad"))
+    for n in list_snapshots(opts["dir"])[:-keep]:
+        shutil.rmtree(os.path.join(opts["dir"], n))
+        print(t("removed", name=n))
+    return 0
+
+
+def parse_args(argv):
+    opts = {"all": False, "deep": False, "now": False, "no_color": False, "list": False,
+            "output": None, "dir": SNAP_DIR, "keep": None}
+    pos = []
+    it = iter(argv)
+    for a in it:
+        if a in ("--all", "--deep", "--now", "--no-color", "--list"):
+            opts[a[2:].replace("-", "_")] = True
+        elif a in ("-o", "--output", "--dir", "--keep"):
+            v = next(it, None)
+            if v is None:
+                raise Fatal(t("bad_option", opt=a))
+            opts[{"-o": "output"}.get(a, a[2:])] = v
+        elif a.startswith(("--output=", "--dir=", "--keep=")):
+            k, v = a[2:].split("=", 1)
+            opts[k] = v
+        elif a.startswith("-") and a not in ("-h", "--help", "-V", "--version"):
+            raise Fatal(t("bad_option", opt=a))
+        else:
+            pos.append(a)
+    opts["color"] = sys.stdout.isatty() and not opts["no_color"] and not os.environ.get("NO_COLOR")
+    return opts, pos
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    set_language(load_conf().get("LANGUAGE"))
+    try:
+        opts, pos = parse_args(args)
+        cmd = pos[0] if pos else "status"
+        rest = pos[1:]
+        if cmd in ("-h", "--help", "help"):
+            print(t("help", version=VERSION))
+            return 0
+        if cmd in ("-V", "--version", "version"):
+            print(f"eac-snapshot {VERSION}")
+            return 0
+        if rest and cmd in ("take", "guard") and not NAME_RE.match(rest[0]):
+            raise Fatal(t("label_bad"))
+        commands = {
+            "status": lambda: cmd_status(opts),
+            "report": lambda: cmd_report(opts, rest),
+            "updates": lambda: cmd_updates(rest),
+            "check": lambda: cmd_check(opts),
+            "take": lambda: cmd_take(opts, rest),
+            "guard": lambda: cmd_guard(opts, rest),
+            "diff": lambda: cmd_diff(opts, rest),
+            "list": lambda: cmd_list(opts),
+            "rm": lambda: cmd_rm(opts, rest),
+            "prune": lambda: cmd_prune(opts),
+        }
+        if cmd not in commands:
+            print(t("help", version=VERSION))
+            return 2
+        if os.geteuid() != 0:
+            print(t("need_root", args=" ".join(args)))
+            return 1
+        os.umask(0o077)
+        return commands[cmd]()
+    except Fatal as e:
+        print(f"eac-snapshot: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:          # e.g. piped into `head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

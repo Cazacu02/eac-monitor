@@ -1,8 +1,8 @@
 # EAC Monitor: developer tasks. Run `make help` to list them.
 PY         ?= python3
 SHELLCHECK ?= shellcheck
-PY_FILES   := src/eac-monitor tests/test_monitor.py tests/e2e/run_e2e.py tests/e2e/fake_eac.py \
-	          tools/make-samples.py
+PY_FILES   := src/eac-monitor src/eac-snapshot tests/test_monitor.py tests/test_snapshot.py \
+	          tests/e2e/run_e2e.py tests/e2e/fake_eac.py tools/make-samples.py
 SH_FILES   := install.sh src/eac-monitor-notify src/eac-monitor-uninstall tools/build-installer.sh
 
 .PHONY: help all lint test dist samples e2e install uninstall clean
@@ -11,7 +11,7 @@ help:
 	@echo "make lint        pyflakes + bash -n + shellcheck"
 	@echo "make test        unit tests (no root, no auditd needed)"
 	@echo "make dist        build dist/eac-monitor-install.sh and its .sha256"
-	@echo "make samples     regenerate docs/sample-report*.txt"
+	@echo "make samples     regenerate docs/sample-*.txt"
 	@echo "sudo make e2e    end-to-end test: real auditd + fake EAC (use a throwaway VM)"
 	@echo "sudo make install | uninstall"
 	@echo "make clean"

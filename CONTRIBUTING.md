@@ -42,8 +42,8 @@ sudo make e2e
 - **Python: standard library only**, compatible with 3.10. The monitor must run on a fresh
   install without pip.
 - **Shell: bash**, and `shellcheck` must pass.
-- **Every user-visible string goes through the message catalog** (`MSG` in `src/eac-monitor`)
-  in **every language**. The tests fail if a key or a `{placeholder}` is missing in one of
+- **Every user-visible string goes through the message catalog** (`MSG` in `src/eac-monitor`,
+  and `MSG` in `src/eac-snapshot` for the update checks) in **every language**. The tests fail if a key or a `{placeholder}` is missing in one of
   them. The notifier and the installer have their own small string tables.
 - **The report must stay honest.** If a change makes something invisible, it goes into the
   "What it cannot see" list. A session where monitoring was degraded must never get ✅.
@@ -51,12 +51,12 @@ sudo make e2e
   and information, explain why in the pull request.
 - Changes to the report format: run `make samples` and commit the updated `docs/sample-*.txt`.
 - New behaviour gets a unit test (see `tests/test_monitor.py`: the `AuditLog` helper builds
-  audit lines in a few calls).
+  audit lines in a few calls; `tests/test_snapshot.py` builds update-check snapshots by hand).
 
 ## Adding a language
 
-1. Copy the `"en"` block of `MSG` in `src/eac-monitor` to a new code (for example `"de"`)
-   and translate the values. Keep the keys and the `{placeholders}`.
+1. Copy the `"en"` block of `MSG` in `src/eac-monitor` and in `src/eac-snapshot` to a new code
+   (for example `"de"`) and translate the values. Keep the keys and the `{placeholders}`.
 2. Nothing to do for detection: `LANG=de_DE.UTF-8` picks `"de"` automatically.
 3. Add the strings in `src/eac-monitor-notify` (the `S_*` variables) and in `install.sh`
    (the message table and the language detection).
@@ -64,8 +64,8 @@ sudo make e2e
 
 ## Releases (maintainer)
 
-1. Update `VERSION` in `src/eac-monitor` and `install.sh`, and add a section to
-   `CHANGELOG.md`. A test checks that all three match.
+1. Update `VERSION` in `src/eac-monitor`, `src/eac-snapshot` and `install.sh`, and add a section
+   to `CHANGELOG.md`. Tests check that they all match.
 2. Commit, then tag: `git tag v1.2.0 && git push origin main --tags`.
 3. The release workflow runs the tests, builds `eac-monitor-install.sh` and its `.sha256`,
    and publishes them with the changelog section as release notes.

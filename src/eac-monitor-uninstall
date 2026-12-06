@@ -23,8 +23,10 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 USER_NAME=$(sed -n 's/^USER=//p' "$CONF" 2>/dev/null | tr -d "\"'")
 
-systemctl disable --now eacm-session.service eacm-pre.service >/dev/null 2>&1
-rm -f /etc/systemd/system/eacm-session.service /etc/systemd/system/eacm-pre.service
+systemctl disable --now eacm-session.service eacm-pre.service eacm-updates.timer \
+    eacm-updates.service >/dev/null 2>&1
+rm -f /etc/systemd/system/eacm-session.service /etc/systemd/system/eacm-pre.service \
+      /etc/systemd/system/eacm-updates.service /etc/systemd/system/eacm-updates.timer
 systemctl daemon-reload 2>/dev/null
 
 locked=0
@@ -43,6 +45,7 @@ fi
 
 nft delete table inet eacm >/dev/null 2>&1
 rm -rf /var/lib/eac-monitor /run/eac-monitor "$CONF"
+[ -d /etc/eac-monitor ] && rm -rf /etc/eac-monitor          # stand-alone eac-snapshot preview
 
 if [ -n "$USER_NAME" ]; then
     H=$(getent passwd "$USER_NAME" | cut -d: -f6)
@@ -51,7 +54,7 @@ if [ -n "$USER_NAME" ]; then
         rm -f "$H/.local/bin/eac-monitor-notify" "$H/.config/autostart/eac-monitor-notify.desktop"
     fi
 fi
-rm -f /usr/local/sbin/eac-monitor
+rm -f /usr/local/sbin/eac-monitor /usr/local/sbin/eac-snapshot
 echo "$S_DONE"
 echo "$S_LEFT"
 rm -f /usr/local/sbin/eac-monitor-uninstall
